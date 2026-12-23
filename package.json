@@ -24,8 +24,21 @@
   "devDependencies": {
     "husky": "^9.1.0"
   },
-  "keywords": ["trading", "dashboard", "forex", "crypto", "stocks", "real-time", "nodejs"],
+  "keywords": [
+    "trading",
+    "dashboard",
+    "forex",
+    "crypto",
+    "stocks",
+    "real-time",
+    "nodejs"
+  ],
   "author": "Trading Dashboard Developer",
   "license": "Private",
-  "engines": { "node": ">=18.0.0" }
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "allowScripts": {
+    "canvas@3.2.3": true
+  }
 }

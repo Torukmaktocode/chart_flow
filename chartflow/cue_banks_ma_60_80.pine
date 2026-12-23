@@ -1,0 +1,16 @@
+// CUE BANKS MA v2 - SMA 60 (blanca) + SMA 80 (verde)
+// El look de sus charts intradia (lineas suaves y alejadas del precio)
+//@version=5
+indicator('Cue Banks MA 60/80', overlay=true)
+
+fastLen = input.int(60, 'Longitud rapida', minval=1, maxval=500)
+slowLen = input.int(80, 'Longitud lenta', minval=1, maxval=500)
+maType = input.string('SMA', 'Tipo de media', options=['SMA','EMA','RMA','WMA'])
+fastColor = input.color(color.white, 'Color media rapida')
+slowColor = input.color(color.green, 'Color media lenta')
+
+rawFast = maType == 'EMA' ? ta.ema(close, fastLen) : maType == 'SMA' ? ta.sma(close, fastLen) : maType == 'RMA' ? ta.rma(close, fastLen) : ta.wma(close, fastLen)
+rawSlow = maType == 'EMA' ? ta.ema(close, slowLen) : maType == 'SMA' ? ta.sma(close, slowLen) : maType == 'RMA' ? ta.rma(close, slowLen) : ta.wma(close, slowLen)
+
+plot(rawFast, 'Media rapida', color=fastColor, linewidth=2)
+plot(rawSlow, 'Media lenta', color=slowColor, linewidth=2)

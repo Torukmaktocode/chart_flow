@@ -1,0 +1,15 @@
+// CUE BANKS MA - SMA 60 (blanca) + SMA 80 (verde)
+//@version=5
+indicator('Cue Banks MA', overlay=true)
+
+fastLen = input.int(60, 'Longitud rapida', minval=1, maxval=500)
+slowLen = input.int(80, 'Longitud lenta', minval=1, maxval=500)
+maType = input.string('SMA', 'Tipo de media', options=['SMA','EMA','RMA','WMA'])
+fastColor = input.color(color.white, 'Color media rapida')
+slowColor = input.color(color.green, 'Color media lenta')
+
+rawFast = maType == 'SMA' ? ta.sma(close, fastLen) : maType == 'EMA' ? ta.ema(close, fastLen) : ta.wma(close, fastLen)
+rawSlow = maType == 'SMA' ? ta.sma(close, slowLen) : maType == 'EMA' ? ta.ema(close, slowLen) : ta.wma(close, slowLen)
+
+plot(rawFast, 'Media rapida', color=fastColor, linewidth=2)
+plot(rawSlow, 'Media lenta', color=slowColor, linewidth=2)

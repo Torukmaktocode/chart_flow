@@ -1,0 +1,19 @@
+// CUE BANKS MA COMBOS - un solo indicador, selector de combinaciones
+// Elige la combinacion desde los ajustes del indicador
+//@version=5
+indicator('Cue Banks MA Combo', overlay=true)
+
+combo = input.string('8/18 EMA', 'Combinacion', options=['7/18 EMA','8/18 EMA','9/21 EMA','10/21 EMA','20/50 EMA','20/50 SMA','60/80 SMA','50/200 SMA','100/200 SMA'])
+
+fastLen = combo == '7/18 EMA' ? 7 : combo == '8/18 EMA' ? 8 : combo == '9/21 EMA' ? 9 : combo == '10/21 EMA' ? 10 : combo == '20/50 EMA' ? 20 : combo == '20/50 SMA' ? 20 : combo == '60/80 SMA' ? 60 : combo == '50/200 SMA' ? 50 : 100
+slowLen = combo == '7/18 EMA' ? 18 : combo == '8/18 EMA' ? 18 : combo == '9/21 EMA' ? 21 : combo == '10/21 EMA' ? 21 : combo == '20/50 EMA' ? 50 : combo == '20/50 SMA' ? 50 : combo == '60/80 SMA' ? 80 : combo == '50/200 SMA' ? 200 : 200
+maType = combo == '20/50 SMA' ? 'SMA' : combo == '60/80 SMA' ? 'SMA' : combo == '50/200 SMA' ? 'SMA' : combo == '100/200 SMA' ? 'SMA' : 'EMA'
+
+rawFast = maType == 'EMA' ? ta.ema(close, fastLen) : maType == 'SMA' ? ta.sma(close, fastLen) : ta.wma(close, fastLen)
+rawSlow = maType == 'EMA' ? ta.ema(close, slowLen) : maType == 'SMA' ? ta.sma(close, slowLen) : ta.wma(close, slowLen)
+
+fastColor = input.color(color.white, 'Color media rapida')
+slowColor = input.color(color.green, 'Color media lenta')
+
+plot(rawFast, 'Media rapida', color=fastColor, linewidth=2)
+plot(rawSlow, 'Media lenta', color=slowColor, linewidth=2)

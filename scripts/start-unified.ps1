@@ -81,7 +81,7 @@ Start-Process -WindowStyle Hidden -WorkingDirectory $warroomDir -FilePath $NODE 
 # Esperar a que los servicios estén listos
 Write-Host ""
 Write-Host "3. Esperando servicios..." -ForegroundColor Magenta
-Start-Sleep -Seconds 6
+Start-Sleep -Seconds 15
 
 # Verificar servicios
 $services = @(
@@ -127,6 +127,6 @@ Write-Host "  • ChartFlow Backtest: http://127.0.0.1:8790/dashboard.html" -For
 Write-Host "  • War Room:           http://127.0.0.1:3001/" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "Para detener todos los servicios:" -ForegroundColor White
-Write-Host "  .\scripts\stop-all.ps1" -ForegroundColor Yellow
+Write-Host "  .\scripts\stop-unified.ps1" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "Presiona Ctrl+C para salir..." -ForegroundColor Gray
