@@ -135,7 +135,10 @@ const lastUp = {};
 setInterval(async () => {
   for (const svc of SERVICES) {
     const up = await portBusy(svc.port);
-    if (!up && !childrenLock[svc.name]) {
+    // Si el proceso que lanzamos sigue vivo (aun cargando datos), NO relanzar:
+    // antes el watchdog respawneaba backtest y chocaba con EADDRINUSE 8790
+    const alive = children[svc.name] && children[svc.name].exitCode === null && !children[svc.name].killed;
+    if (!up && !alive && !childrenLock[svc.name]) {
       childrenLock[svc.name] = true;
       forward(svc.name, "[watchdog] servicio caido - reiniciando en background");
       await ensureService(svc);
