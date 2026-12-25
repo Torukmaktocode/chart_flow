@@ -2510,13 +2510,79 @@ function countdownText(tf){
 }
 function fitCanvas(canvas, width, height){
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.round(width * dpr));
-  canvas.height = Math.max(1, Math.round(height * dpr));
-  canvas.style.width = width + "px";
-  canvas.style.height = height + "px";
+  const bw = Math.max(1, Math.round(width * dpr));
+  const bh = Math.max(1, Math.round(height * dpr));
+  if(canvas.width !== bw) canvas.width = bw;
+  if(canvas.height !== bh) canvas.height = bh;
+  const w = Math.round(width) + "px", h = Math.round(height) + "px";
+  if(canvas.style.width !== w) canvas.style.width = w;
+  if(canvas.style.height !== h) canvas.style.height = h;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.globalAlpha = 1;
+  ctx.setLineDash([]);
+  ctx.lineWidth = 1;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
   return ctx;
+}
+// Caché de indicadores estilo TradingView: los cálculos se hacen sobre el
+// historico completo UNA vez por cambio de datos/settings, nunca por frame.
+const _indicatorCache = new Map();
+function dataSignature(candles){
+  if(!candles || !candles.length) return "0";
+  const last = candles[candles.length - 1];
+  return `${candles.length}|${last.t}|${last.c}|${last.o}|${last.h}|${last.l}|${last.v || 0}`;
+}
+function cachedCompute(key, candles, settings, fn){
+  let sig;
+  try { sig = `${dataSignature(candles)}|${JSON.stringify(settings || {})}`; }
+  catch { sig = `${dataSignature(candles)}|${Date.now()}`; }
+  const hit = _indicatorCache.get(key);
+  if(hit && hit.sig === sig) return hit.value;
+  const value = fn(candles, settings);
+  if(_indicatorCache.size > 400) _indicatorCache.clear();
+  _indicatorCache.set(key, {sig, value});
+  return value;
+}
+// Busqueda por tiempo para sincronizar paneles con distinto timeframe
+function findTimeIndex(candles, timeMs){
+  if(!candles || !candles.length) return -1;
+  let lo = 0, hi = candles.length - 1;
+  while(lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if(candles[mid].t < timeMs) lo = mid + 1;
+    else hi = mid;
+  }
+  if(lo > 0 && Math.abs(candles[lo - 1].t - timeMs) < Math.abs(candles[lo].t - timeMs)) return lo - 1;
+  return lo;
+}
+function interpTimeAtIndex(candles, giF){
+  const n = candles.length;
+  if(!n) return 0;
+  const i0 = clamp(Math.floor(giF), 0, n - 1), i1 = clamp(i0 + 1, 0, n - 1);
+  const f = clamp(giF - i0, 0, 1);
+  return candles[i0].t * (1 - f) + candles[i1].t * f;
+}
+function interpIndexAtTime(candles, timeMs){
+  const n = candles.length;
+  if(!n) return 0;
+  if(timeMs <= candles[0].t) return 0;
+  if(timeMs >= candles[n - 1].t) {
+    const span = Math.max(1, n - 1);
+    return (n - 1) + (timeMs - candles[n - 1].t) / Math.max(1, (candles[n - 1].t - candles[0].t) / span);
+  }
+  let lo = 0, hi = n - 1;
+  while(lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if(candles[mid].t < timeMs) lo = mid; else hi = mid;
+  }
+  const dt = Math.max(1, candles[hi].t - candles[lo].t);
+  return lo + (timeMs - candles[lo].t) / dt;
+}
+function avgBarMs(candles){
+  if(!candles || candles.length < 2) return 5 * 60000;
+  return Math.max(1000, (candles[candles.length - 1].t - candles[0].t) / (candles.length - 1));
 }
 function hexToRgb(hex){
   const value = hex.replace("#", "");
@@ -3858,6 +3924,7 @@ class ChartPanel {
     });
   }
   resetView(){
+    if(this.view?.zoomFrame) cancelAnimationFrame(this.view.zoomFrame);
     this.view = {xZoom:1.35,yZoom:1,targetXZoom:1.35,targetYZoom:1,xOffset:0,yOffset:0,zoomFrame:null};
     this.axisDrag = null;
   }
@@ -3910,6 +3977,7 @@ class ChartPanel {
       this.el.querySelector(".unit").textContent = shown.unit || "USD";
       loading.style.display = "none";
       this.draw();
+      if(layoutMode > 1) syncXViewFrom(panels[activeIndex] || this);
       if(last) checkAlerts(last.c, requestedSymbol);
       renderWatchlist();
     }catch(e){
@@ -3969,17 +4037,23 @@ class ChartPanel {
     });
   }
   visibleCandles(){
-    if(this.candles.length < 2) return this.candles;
-    let visibleCount = Math.max(20, Math.floor(this.candles.length / Math.max(1, this.view.xZoom)));
-    visibleCount = Math.min(this.candles.length, visibleCount);
-    const maxOffset = Math.max(0, this.candles.length - visibleCount);
-    this.view.xOffset = clamp(this.view.xOffset || 0, 0, maxOffset);
-    let end = this.candles.length - Math.round(this.view.xOffset || 0);
-    end = clamp(end, visibleCount, this.candles.length);
-    // ventana logica expuesta para el render con desborde (pan rigido)
-    this._winStart = Math.max(0, end - visibleCount);
+    const N = this.candles.length;
+    if(N < 2) return this.candles;
+    const xZoom = Math.max(1, Number(this.view.xZoom) || 1);
+    const visibleCountF = Math.min(N, Math.max(2, N / xZoom));
+    const maxOffset = Math.max(0, N - visibleCountF);
+    this.view.xOffset = clamp(Number(this.view.xOffset) || 0, 0, maxOffset);
+    // Posicion flotante (pan sub-barra como TradingView): las cajas y velas
+    // se desplazan de forma continua; solo la ventana de datos usa enteros.
+    const endF = N - this.view.xOffset;
+    const winStartF = endF - visibleCountF;
+    const winStart = clamp(Math.floor(winStartF), 0, N - 1);
+    const end = clamp(Math.ceil(endF), winStart + 1, N);
+    this._winStart = winStart;
     this._winEnd = end;
-    return this.candles.slice(this._winStart, end);
+    this._winStartF = winStartF;
+    this._visibleCountF = visibleCountF;
+    return this.candles.slice(winStart, end);
   }
   priceAtClientY(clientY){
     if(!this.lastScale) return null;
@@ -3990,27 +4064,30 @@ class ChartPanel {
   updateCrosshair(clientX, clientY){
     if(!this.lastScale || !this.lastChart) return this.hideCrosshair();
     const rect = this.el.getBoundingClientRect();
-    const {left, mainW, mainH, data, plotLeftPad = 0, plotW: savedPlotW} = this.lastChart;
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
-    const mainX = localX - left;
-    const mainY = localY;
-    if(mainX < 0 || mainX > mainW || mainY < 0 || mainY > mainH || !data?.length) return this.hideCrosshair();
+    const {left, mainW, mainH, plotLeftPad = 0} = this.lastChart;
+    const mainX = clientX - rect.left - left;
+    const mainY = clientY - rect.top;
+    if(mainX < 0 || mainX > mainW || mainY < 0 || mainY > mainH || !this.candles.length) return this.hideCrosshair();
     const price = this.lastScale.hi - (mainY / mainH) * this.lastScale.range;
-    // Misma formula que draw(): area completa + velas fantasma del offset.
-    // Usa barW guardado por el ultimo draw para calzar exacto con las velas
-    const rightBars = clamp(Number(designSettings.rightBars) || 0, 0, 40);
-    const padBase = (layoutMode > 1) ? 220 : 320;
-    const rightPad = Math.round(Math.min(
-      clamp(padBase + rightBars * 2, padBase, padBase + 40),
-      Math.max(0, mainW - 80)
-    ));
-    const plotFull = Math.max(1, mainW - plotLeftPad);
-    const xDenom = Math.max(1, data.length - 1);
-    const extraBars = rightPad * xDenom / Math.max(1, plotFull - rightPad);
-    const barW = this.lastChart.barW || (plotFull / (xDenom + extraBars));
-    const idx = clamp(Math.round((mainX - plotLeftPad) / barW), 0, data.length - 1);
-    const xPos = left + plotLeftPad + idx * barW;
+    const xg = this.lastChart.xg;
+    const barW = this.lastChart.barW;
+    const gi = clamp(Math.round(mainX / barW + (this.lastChart.winStartF || 0)), 0, this.candles.length - 1);
+    const xPos = left + xg(gi);
+    const bar = this.candles[gi];
+    this.paintCrosshair(xPos - left, mainY, price, bar?.t);
+    // Crosshair sincronizado por tiempo en el resto de paneles (estilo TradingView)
+    if(layoutMode > 1 && bar) {
+      const t = bar.t;
+      panels.slice(0, layoutMode).forEach(p => {
+        if(p === this) return;
+        p.syncCrosshairTime(t);
+      });
+    }
+  }
+  paintCrosshair(mainX, mainY, price, timeMs){
+    if(!this.lastChart) return;
+    const {left, mainW, mainH, right, yW, totalH} = this.lastChart;
+    const xPos = left + mainX;
     const reticleStyle = designSettings.reticleStyle === "solid" ? "solid" : "dashed";
     const reticleColor = rgba(designSettings.reticleColor || "#d4d4d9", .72);
     this.el.classList.add("crosshair-active");
@@ -4023,17 +4100,30 @@ class ChartPanel {
     this.$("cross-h").style.borderTopColor = reticleColor;
     this.$("cross-h").style.top = Math.round(mainY) + "px";
     this.$("cross-h").style.left = left + "px";
-    this.$("cross-h").style.right = (this.lastChart.right + this.lastChart.yW) + "px";
+    this.$("cross-h").style.right = (right + yW) + "px";
     this.$("cross-price").style.display = "block";
-    // anclada dentro del eje: nunca se corta arriba/abajo (estilo TradingView)
     this.$("cross-price").style.top = Math.round(clamp(mainY, 12, mainH - 12)) + "px";
-    this.$("cross-price").style.right = (this.lastChart.right + 6) + "px";
+    this.$("cross-price").style.right = (right + 6) + "px";
     this.$("cross-price").textContent = fmtPrice(price);
-    this.$("cross-time").style.display = "block";
-    this.$("cross-time").style.left = Math.round(xPos) + "px";
-    this.$("cross-time").style.top = (this.lastChart.totalH + 15) + "px";
-    this.$("cross-time").style.bottom = "auto";
-    this.$("cross-time").textContent = fmtCrosshairTime(data[idx].t);
+    if(timeMs != null) {
+      this.$("cross-time").style.display = "block";
+      this.$("cross-time").style.left = Math.round(xPos) + "px";
+      this.$("cross-time").style.top = (totalH + 15) + "px";
+      this.$("cross-time").style.bottom = "auto";
+      this.$("cross-time").textContent = fmtCrosshairTime(timeMs);
+    } else {
+      this.$("cross-time").style.display = "none";
+    }
+  }
+  syncCrosshairTime(timeMs){
+    if(!this.lastChart || this.index >= layoutMode || this.drag || this.axisDrag) return;
+    const idx = findTimeIndex(this.candles, timeMs);
+    if(idx < 0) return this.hideCrosshair();
+    const mainX = this.lastChart.xg(idx);
+    if(mainX < 0 || mainX > this.lastChart.mainW) return this.hideCrosshair();
+    const yMid = this.lastChart.mainH / 2;
+    const price = this.lastScale ? this.lastScale.hi - (yMid / this.lastChart.mainH) * this.lastScale.range : 0;
+    this.paintCrosshair(mainX, yMid, price, this.candles[idx].t);
   }
   hideCrosshair(){
     this.el.classList.remove("crosshair-active");
@@ -4043,28 +4133,32 @@ class ChartPanel {
     });
   }
   scaleFor(data){
-    const vals = [];
-    data.forEach(p => vals.push(p.h, p.l));
+    let lo = Infinity, hi = -Infinity;
+    const push = v => { if(Number.isFinite(v)) { if(v < lo) lo = v; if(v > hi) hi = v; } };
+    data.forEach(p => { push(p.h); push(p.l); });
+    if(!Number.isFinite(lo)) { lo = 0; hi = 1; }
     const panelSymbol = designSettings.syncSymbol ? activeSymbolKey : (this.symbolKey || activeSymbolKey);
     alerts.forEach(alert => {
-      if(alert.active !== false && alertSymbolKey(alert.symbol) === alertSymbolKey(panelSymbol) && Number.isFinite(Number(alert.value))) vals.push(Number(alert.value));
+      if(alert.active !== false && alertSymbolKey(alert.symbol) === alertSymbolKey(panelSymbol)) push(Number(alert.value));
     });
+    // EMA del historico completo (con cache) — los MISMOS valores que se pintan
+    // en drawEMAOverlay, asi el autoscale nunca queda desalineado de las lineas.
+    const s = Math.max(0, this._winStart || 0), e = Math.min(this.candles.length, this._winEnd || data.length);
     visibleEmaItems().forEach(item => {
       const settings = getEmaSettingsFor(item);
-      const indicator = computeEMAIndicator(data, settings);
-      indicator.ema.forEach(v => { if(Number.isFinite(v)) vals.push(v); });
-      if(indicator.smoothing) indicator.smoothing.forEach(v => { if(Number.isFinite(v)) vals.push(v); });
-      if(indicator.stdev && indicator.smoothing) {
-        indicator.smoothing.forEach((v, i) => {
-          const sd = indicator.stdev[i];
+      const indicator = cachedCompute(`ema:${item.id}:${this.index}`, this.candles, settings, computeEMAIndicator);
+      for(let i = s; i < e; i++) {
+        push(indicator.ema[i]);
+        if(indicator.smoothing) push(indicator.smoothing[i]);
+        if(indicator.stdev && indicator.smoothing) {
+          const v = indicator.smoothing[i], sd = indicator.stdev[i];
           if(Number.isFinite(v) && Number.isFinite(sd)) {
-            vals.push(v + sd * settings.bbMult, v - sd * settings.bbMult);
+            push(v + sd * settings.bbMult);
+            push(v - sd * settings.bbMult);
           }
-        });
+        }
       }
     });
-    let lo = Math.min(...vals);
-    let hi = Math.max(...vals);
     const raw = hi - lo || 1;
     const bottomPad = raw * (clamp(Number(designSettings.bottomMargin) || 0, 0, 30) / 100);
     const topPad = raw * (clamp(Number(designSettings.topMargin) || 0, 0, 30) / 100);
@@ -4085,73 +4179,93 @@ class ChartPanel {
     chg.textContent = `${diff >= 0 ? "+" : ""}${fmtPrice(diff)} (${diff >= 0 ? "+" : ""}${pct.toFixed(2).replace(".",",")}%)`;
     chg.className = "change " + (diff >= 0 ? "up" : "dn");
   }
-  pivotMitigationIndex(data, group, value, side){
-    for(let i = group.end + 1; i < data.length; i++) {
-      if(side === "high" && data[i].h >= value) return i;
-      if(side === "low" && data[i].l <= value) return i;
-    }
-    return null;
+  killzoneGroups(){
+    const settingsSig = {
+      kz: indicatorSettings.killzones.map(k => ({key:k.key, enabled:k.enabled, start:k.start, end:k.end, days:k.days, color:k.color, label:k.label})),
+      maxDays: indicatorSettings.maxDays,
+      stop: indicatorSettings.stopOnceMitigated,
+      mid: indicatorSettings.showMidpoints
+    };
+    return cachedCompute(`kz:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settingsSig, (candles) => {
+      const sessions = indicatorSettings.killzones.filter(kz => kz.enabled);
+      return sessions.map(session => {
+        let current = null;
+        const groups = [];
+        const mitIdx = (startGi, value, side) => {
+          for(let i = startGi; i < candles.length; i++) {
+            if(side === "high" && candles[i].h >= value) return i;
+            if(side === "low" && candles[i].l <= value) return i;
+          }
+          return null;
+        };
+        candles.forEach((bar, gi) => {
+          if(inSession(bar.t, session)) {
+            if(!current) current = {start:gi, end:gi, high:bar.h, low:bar.l};
+            current.end = gi;
+            current.high = Math.max(current.high, bar.h);
+            current.low = Math.min(current.low, bar.l);
+          } else if(current) {
+            const mid = (current.high + current.low) / 2;
+            const hEnd = mitIdx(current.end + 1, current.high, "high");
+            const lEnd = mitIdx(current.end + 1, current.low, "low");
+            groups.push({...current, hEnd, lEnd, midEnd: hEnd != null ? (lEnd != null ? Math.min(hEnd, lEnd) : hEnd) : lEnd, mid});
+            current = null;
+          }
+        });
+        if(current) {
+          const mid = (current.high + current.low) / 2;
+          const hEnd = mitIdx(current.end + 1, current.high, "high");
+          const lEnd = mitIdx(current.end + 1, current.low, "low");
+          groups.push({...current, hEnd, lEnd, midEnd: hEnd != null ? (lEnd != null ? Math.min(hEnd, lEnd) : hEnd) : lEnd, mid});
+        }
+        return {session, groups};
+      });
+    });
   }
-  drawKillzones(ctx, data, scale, x, y, mainW, candleW){
-    if(!hasVisibleIndicator("ict") || !data.length) return;
+  drawKillzones(ctx, y, xg, mainW, rStart, rEnd){
+    if(!hasVisibleIndicator("ict") || !this.candles.length) return;
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, mainW, this.lastScale?.mainH || ctx.canvas.height);
+    ctx.clip();
     const labelPx = indicatorSettings.labelSize === "Grande" ? 13 : indicatorSettings.labelSize === "Normal" ? 11 : 10;
     ctx.font = `bold ${labelPx}px 'JetBrains Mono', monospace`;
     ctx.textBaseline = "middle";
 
-    indicatorSettings.killzones.filter(kz => kz.enabled).forEach(session => {
-      let current = null;
-      const groups = [];
-
-      data.forEach((bar, index) => {
-        if(inSession(bar.t, session)) {
-          if(!current) current = {start:index, end:index, high:bar.h, low:bar.l};
-          current.end = index;
-          current.high = Math.max(current.high, bar.h);
-          current.low = Math.min(current.low, bar.l);
-        } else if(current) {
-          groups.push(current);
-          current = null;
-        }
-      });
-      if(current) groups.push(current);
-
-      groups.slice(-indicatorSettings.maxDays).forEach(group => {
-        const x1 = Math.max(0, x(group.start) - candleW);
-        const x2 = Math.min(mainW, x(group.end) + candleW);
+    this.killzoneGroups().forEach(({session, groups}) => {
+      // Solo sesiones que intersectan la ventana de render; nunca recalculadas
+      // sobre el slice visible (eso cambiaba sus niveles al hacer pan).
+      const visible = groups.filter(g => g.end >= rStart - 2 && g.start <= rEnd + 2);
+      visible.slice(-Math.max(1, Number(indicatorSettings.maxDays) || 10)).forEach(group => {
+        const x1 = xg(group.start);
+        const x2 = xg(group.end + 1);
         const top = y(group.high);
-        const bottom = y(group.low);
-        const height = Math.max(2, bottom - top);
-
-        ctx.fillStyle = "transparent";
-        ctx.strokeStyle = "transparent";
-        ctx.lineWidth = 0;
+        const midY = y((group.high + group.low) / 2);
 
         if(indicatorSettings.showPivots) {
           ctx.setLineDash([]);
           ctx.strokeStyle = rgba(session.color, 0.30);
           ctx.lineWidth = indicatorSettings.pivotWidth;
           setStrokePattern(ctx, indicatorSettings.pivotStyle);
-          const highEnd = indicatorSettings.stopOnceMitigated ? this.pivotMitigationIndex(data, group, group.high, "high") : null;
-          const lowEnd = indicatorSettings.stopOnceMitigated ? this.pivotMitigationIndex(data, group, group.low, "low") : null;
-          const highX2 = highEnd == null ? mainW : Math.min(mainW, x(highEnd));
-          const lowX2 = lowEnd == null ? mainW : Math.min(mainW, x(lowEnd));
+          const highEnd = indicatorSettings.stopOnceMitigated ? group.hEnd : null;
+          const lowEnd = indicatorSettings.stopOnceMitigated ? group.lEnd : null;
+          const highX2 = highEnd == null ? mainW : xg(highEnd + 1);
+          const lowX2 = lowEnd == null ? mainW : xg(lowEnd + 1);
           ctx.beginPath();
-          ctx.moveTo(x1, y(group.high));
-          ctx.lineTo(Math.max(x2, highX2), y(group.high));
+          ctx.moveTo(x1, top);
+          ctx.lineTo(Math.max(x2, highX2), top);
           ctx.moveTo(x1, y(group.low));
           ctx.lineTo(Math.max(x2, lowX2), y(group.low));
           ctx.stroke();
 
           if(indicatorSettings.showMidpoints) {
-            const mid = (group.high + group.low) / 2;
-            const midEnd = indicatorSettings.stopOnceMitigated ? (this.pivotMitigationIndex(data, group, mid, "high") ?? this.pivotMitigationIndex(data, group, mid, "low")) : null;
-            const midX2 = midEnd == null ? mainW : Math.min(mainW, x(midEnd));
+            const midEnd = indicatorSettings.stopOnceMitigated ? group.midEnd : null;
+            const midX2 = midEnd == null ? mainW : xg(midEnd + 1);
             ctx.lineWidth = indicatorSettings.midWidth;
             setStrokePattern(ctx, indicatorSettings.midStyle);
             ctx.beginPath();
-            ctx.moveTo(x1, y(mid));
-            ctx.lineTo(Math.max(x2, midX2), y(mid));
+            ctx.moveTo(x1, midY);
+            ctx.lineTo(Math.max(x2, midX2), midY);
             ctx.stroke();
             ctx.setLineDash([]);
           }
@@ -4159,11 +4273,11 @@ class ChartPanel {
 
         ctx.fillStyle = rgba(indicatorSettings.textColor, 1 - indicatorSettings.textAlpha);
         if(indicatorSettings.showText && x2 - x1 > 42) ctx.fillText(session.label, x1 + 5, top + 8);
-        if(indicatorSettings.showPivotLabels && mainW - x1 > 72) {
+        if(indicatorSettings.showPivotLabels && mainW - Math.max(0, x1) > 72) {
           const hiText = indicatorSettings.labelPrice ? `${session.hi} (${fmtPrice(group.high)})` : session.hi;
           const loText = indicatorSettings.labelPrice ? `${session.lo} (${fmtPrice(group.low)})` : session.lo;
-          const lx = indicatorSettings.labelRight ? mainW - 78 : Math.min(mainW - 72, x1 + 8);
-          ctx.fillText(hiText, lx, y(group.high) - 13);
+          const lx = indicatorSettings.labelRight ? mainW - 78 : Math.max(4, Math.min(mainW - 72, x1 + 8));
+          ctx.fillText(hiText, lx, top - 13);
           ctx.fillText(loText, lx, y(group.low) + 14);
         }
       });
@@ -4205,33 +4319,31 @@ class ChartPanel {
     });
     ctx.restore();
   }
-  drawSeriesLine(ctx, data, series, x, y, color, width = 1.7, offset = 0){
+  drawSeriesLine(ctx, data, series, x, y, color, width = 1.7, offset = 0, startIdx = null, endIdx = null){
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.beginPath();
+    const len = series.length;
+    const minI = startIdx == null ? 0 : Math.max(0, startIdx - 1);
+    const maxI = endIdx == null ? len : Math.min(len, endIdx);
+    const shiftMin = startIdx == null ? 0 : startIdx - 1;
+    const shiftMax = endIdx == null ? data.length - 1 : endIdx;
     let open = false;
-    series.forEach((value, i) => {
-      if(!Number.isFinite(value)) {
-        open = false;
-        return;
-      }
+    for(let i = minI; i < maxI; i++) {
+      const value = series[i];
       const shifted = i + offset;
-      if(shifted < 0 || shifted > data.length - 1) {
+      if(!Number.isFinite(value) || shifted < shiftMin || shifted > shiftMax) {
         open = false;
-        return;
+        continue;
       }
       const xx = x(shifted);
       const yy = y(value);
-      if(!open) {
-        ctx.moveTo(xx, yy);
-        open = true;
-      } else {
-        ctx.lineTo(xx, yy);
-      }
-    });
+      if(!open) { ctx.moveTo(xx, yy); open = true; }
+      else ctx.lineTo(xx, yy);
+    }
     ctx.stroke();
     ctx.restore();
   }
@@ -4268,9 +4380,17 @@ class ChartPanel {
   }
   drawSMFCloudOverlay(ctx, data, x, y, mainW, candleW){
     if(data.length < 20) return;
+    const rStart = this._rStart || 0, rEnd = rStart + data.length;
     visibleSmfItems().forEach(item => {
       const settings = getSmfSettingsFor(item);
-      const result = computeSMFCloud(data, settings);
+      const fullRes = cachedCompute(`smf:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeSMFCloud);
+      const sl = arr => arr.slice(rStart, rEnd);
+      const result = {
+        ...fullRes,
+        state: sl(fullRes.state), upper: sl(fullRes.upper), lower: sl(fullRes.lower),
+        bO: sl(fullRes.bO), bC: sl(fullRes.bC), switchUp: sl(fullRes.switchUp),
+        switchDown: sl(fullRes.switchDown), bullRetest: sl(fullRes.bullRetest), bearRetest: sl(fullRes.bearRetest)
+      };
       ctx.save();
       if(settings.colorBg) {
         const lastState = result.state[result.state.length - 1] || 0;
@@ -4392,18 +4512,23 @@ class ChartPanel {
     });
     ctx.restore();
   }
-  drawRtcStrategyOverlay(ctx, data, x, y, mainW){
+  drawRtcStrategyOverlay(ctx, xg, y, mainW, rStart, rEnd){
+    const full = this.candles;
+    const mainH = this.lastScale?.mainH || this.el.clientHeight;
     visibleRtcItems("rtcStrategy").forEach(item => {
       const settings = getRtcSettingsFor(item);
-      const result = computeRtcStrategy(data, settings);
+      // Prepass sobre historico completo con cache: niveles y cajas tienen
+      // indices GLOBALES y no cambian al desplazar la ventana visible.
+      const result = cachedCompute(`rtcStrategy:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, full, settings, computeRtcStrategy);
       ctx.save();
-      const mainH = this.lastScale?.mainH || this.el.clientHeight;
-      const candleW = clamp((mainW - 86) / Math.max(20, data.length) * .62, 2.4, 12);
-      data.forEach((bar, i) => {
-        const state = result.candleState[i];
-        if(!state) return;
-        const xx = x(i);
-        if(xx < -20 || xx > mainW + 20) return;
+      const candleW = this.lastChart?.candleW || clamp(this.lastChart?.barW * .62 || 8, 2.4, 13);
+      const g0 = Math.max(0, rStart), g1 = Math.min(full.length, rEnd);
+      for(let gi = g0; gi < g1; gi++) {
+        const state = result.candleState[gi];
+        if(!state) continue;
+        const bar = full[gi];
+        const xx = xg(gi);
+        if(xx < -20 || xx > mainW + 20) continue;
         const color = state > 0 ? settings.bullColor : settings.bearColor;
         const yo = y(bar.o), yc = y(bar.c), yh = y(bar.h), yl = y(bar.l);
         const top = Math.min(yo, yc), height = Math.max(1.2, Math.abs(yc - yo));
@@ -4413,14 +4538,14 @@ class ChartPanel {
         ctx.fillRect(xx - candleW / 2, top, candleW, height);
         ctx.strokeStyle = rgba("#ffffff", .34);
         ctx.strokeRect(xx - candleW / 2 + .5, top + .5, candleW - 1, Math.max(.5, height - 1));
-      });
-      this.drawSeriesLine(ctx, data, result.fast, x, y, rgba(settings.bullColor, .46), 1);
-      this.drawSeriesLine(ctx, data, result.slow, x, y, rgba(settings.bearColor, .46), 1);
+      }
+      this.drawSeriesLine(ctx, full, result.fast, xg, y, rgba(settings.bullColor, .46), 1, 0, g0, g1);
+      this.drawSeriesLine(ctx, full, result.slow, xg, y, rgba(settings.bearColor, .46), 1, 0, g0, g1);
+      const endX = Math.min(mainW, xg(full.length - 1));
       if(settings.showZones) {
         result.levels.forEach(level => {
-          const xx = x(level.index);
-          const mx = level.sweptIndex !== null ? x(level.sweptIndex) : null;
-          const endX = Math.min(mainW, x(data.length - 1));
+          const xx = xg(level.index);
+          const mx = level.sweptIndex !== null ? xg(level.sweptIndex) : null;
           const yy = y(level.price);
           if(yy < 18 || yy > mainH - 24 || endX < -20 || xx > mainW + 20) return;
           const isHigh = level.type === "high";
@@ -4452,11 +4577,10 @@ class ChartPanel {
             ctx.fillText(isHigh ? "ALTO" : "BAJO", xx + 4, yy + (isHigh ? -5 : 12));
           }
         });
-      }
-      if(settings.showZones) {
         result.zones.forEach(zone => {
-          const x1 = x(zone.index);
-          const x2 = Math.min(mainW, x((zone.sweptIndex ?? zone.index) + 12));
+          const x1 = xg(zone.index);
+          const x2 = Math.min(mainW, xg((zone.sweptIndex ?? zone.index) + 12));
+          if(x2 < 0 || x1 > mainW) return;
           const pad = Math.max(1, (result.atr[zone.index] || 1) * .14);
           const top = y(zone.price + pad), bottom = y(zone.price - pad);
           const color = zone.type === "high" ? settings.bearColor : settings.bullColor;
@@ -4468,7 +4592,7 @@ class ChartPanel {
       }
       if(settings.showLabels) {
         result.events.forEach(ev => {
-          const xx = x(ev.index);
+          const xx = xg(ev.index);
           if(xx < -30 || xx > mainW + 30) return;
           const yy = y(ev.price);
           const isBuy = ev.type.toLowerCase().includes("buy");
@@ -4518,10 +4642,12 @@ class ChartPanel {
     });
   }
   drawRtcStochOverlay(ctx, data, x, y, mainW){
+    const rStart = this._rStart || 0, rEnd = rStart + data.length;
     visibleRtcItems("rtcStoch").forEach(item => {
       const settings = getRtcSettingsFor(item);
-      if(!data || data.length < (Number(settings.kPeriod) || 14) + 5) return;
-      const st = computeRtcStoch(data, settings);
+      if(!this.candles || this.candles.length < (Number(settings.kPeriod) || 14) + 5) return;
+      const fullSt = cachedCompute(`rtcStoch:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeRtcStoch);
+      const st = {k: fullSt.k.slice(rStart, rEnd), d: fullSt.d.slice(rStart, rEnd), signals: fullSt.signals.slice(rStart, rEnd)};
       const mainH = this.lastScale?.mainH || this.el.clientHeight;
       const h = 112, y0 = mainH - h - 40, x0 = 10, w = Math.min(360, mainW - 76);
       const sy = value => y0 + h - clamp(value, 0, 100) / 100 * h;
@@ -4585,10 +4711,9 @@ class ChartPanel {
   drawStrategyJrOverlay(ctx, data, x, y, mainW, candleW, xr, rStart){
     visibleRtcItems("strategyJrV8").forEach(item => {
       const settings = getStrategyJrSettingsFor(item);
-      // El algoritmo corre sobre el HISTORICO COMPLETO (como Pine); si se
-      // calculara sobre el slice visible, los OB/estructuras formados fuera
-      // de la ventana desaparecian al hacer zoom. Reutiliza el prepass del
-      // render base si existe (items[0]); si no, calcula aqui
+      // Algoritmo sobre el historico completo (prepass cacheado del render
+      // base); indices globales mapeados con xFull para que nada se mueva
+      // con el pan.
       const full = this.candles;
       const result = this._jrPrepass || computeStrategyJr(full, settings);
       const mainH = this.lastScale?.mainH || this.el.clientHeight;
@@ -4603,10 +4728,6 @@ class ChartPanel {
       const half = Math.max(1, (candleW || 8) / 2);
       const labelPx = s => s === "normal" ? 11 : s === "small" ? 10 : 8;
       ctx.save();
-
-      // ── 1. barcolor: ahora lo aplica el render base via prepass
-      // (this._jrBarColors) — aqui ya NO se repintan velas para evitar el
-      // doble render (velas blancas asomando en zoom y layouts de 6)
 
       // ── 2. Order Blocks (grises o color; solo swing lleva borde, como en TV)
       const drawOb = (ob, kind) => {
@@ -4802,11 +4923,12 @@ class ChartPanel {
   }
 
   drawRtcStoch6Overlay(ctx, data, x, y, mainW){
+    const rStart = this._rStart || 0, rEnd = rStart + data.length;
     visibleRtcItems("rtcStoch6").forEach((item, panelIndex) => {
       const settings = getRtcStoch6SettingsFor(item);
-      // No dibujar stoch si no hay datos suficientes
-      if(!data || data.length < (settings.kPeriod || 14) + 5) return;
-      const st = computeRtcStoch6(data, settings);
+      if(!this.candles || this.candles.length < (settings.kPeriod || 14) + 5) return;
+      const fullSt = cachedCompute(`stoch6:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeRtcStoch6);
+      const st = {k: fullSt.k.slice(rStart, rEnd), signals: (fullSt.signals || []).slice(rStart, rEnd)};
       const mainH = this.lastScale?.mainH || this.el.clientHeight;
       const pane = this.lastChart?.stochPane || null;
       const h = pane ? pane.h / Math.max(1, pane.count || 1) : 116;
@@ -4815,7 +4937,8 @@ class ChartPanel {
       const x0 = this.lastChart?.plotLeftPad ?? 0;
       const w = this.lastChart?.plotW ?? Math.max(120, mainW - 48);
       const sy = value => y0 + h - clamp(value, 0, 100) / 100 * h;
-      const mapX = i => x0 + (i / Math.max(1, data.length - 1)) * w;
+      // Mismo eje X que las velas (barW + desborde), nunca estirado al panel
+      const mapX = i => x(i);
       ctx.save();
       const panelBg = rgba(designSettings.bgColor, .92);
       ctx.fillStyle = panelBg;
@@ -4873,7 +4996,7 @@ class ChartPanel {
       ctx.fillStyle = "rgba(146,147,154,.4)";
       ctx.fillText(`${settings.overBought}`, paneX + paneW - 6, sy(settings.overBought) - 3);
       ctx.fillText(`${settings.overSold}`, paneX + paneW - 6, sy(settings.overSold) + 11);
-      const last = st.k.at(-1);
+      const last = fullSt.k.at(-1);
       if(Number.isFinite(last)) {
         const by = sy(last);
         const val = last.toFixed(1).replace(".", ",");
@@ -4896,7 +5019,9 @@ class ChartPanel {
       if(settings.showLabels) {
         st.signals.forEach((sig, i) => {
           if(!sig) return;
-          const xx = mapX(i), yy = sy(st.k[i]);
+          const xx = mapX(i);
+          if(xx < -12 || xx > mainW + 12) return;
+          const yy = sy(st.k[i]);
           const buy = sig === "buy";
           const col = buy ? settings.bullColor : settings.bearColor;
           ctx.fillStyle = col;
@@ -4980,9 +5105,11 @@ class ChartPanel {
   }
   drawDisplacementOverlay(ctx, data, x, y, mainW, candleW){
     if(data.length < 2) return;
+    const rStart = this._rStart || 0, rEnd = rStart + data.length;
     visibleDisplacementItems().forEach(item => {
       const settings = getDisplacementSettingsFor(item);
-      const result = computeDisplacement(data, settings);
+      const fullRes = cachedCompute(`disp:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeDisplacement);
+      const result = {...fullRes, bars: fullRes.bars.slice(rStart, rEnd)};
       ctx.save();
       result.bars.forEach((entry, i) => {
         const bar = entry.bar;
@@ -5108,11 +5235,14 @@ class ChartPanel {
     }
     ctx.restore();
   }
-  drawSmartSignalOverlay(ctx, data, x, y, mainW){
-    if(data.length < 30) return;
+  drawSmartSignalOverlay(ctx, xg, y, mainW){
+    const full = this.candles;
+    if(full.length < 30) return;
+    const rStart = this._rStart || 0, rEnd = Math.min(full.length, this._winEnd || full.length);
+    const x = gi => xg(gi);
     visibleSmartSignalItems().forEach(item => {
       const settings = getSmartSignalSettingsFor(item);
-      const result = computeSmartSignal(data, settings);
+      const result = cachedCompute(`smartSignal:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, full, settings, computeSmartSignal);
       const {signal, support, resistance, consolidation, events, alphaPoints, nextZones} = result;
       const color = signal.side === "buy" ? settings.bullColor : signal.side === "sell" ? settings.bearColor : signal.setup.includes("FALSA") ? settings.trapColor : "#92939a";
       ctx.save();
@@ -5148,7 +5278,7 @@ class ChartPanel {
           ctx.fillText(zone.label.toUpperCase(), 10, zy - 15);
         });
       }
-      if(settings.showConsolidation && consolidation.isConsolidating) {
+      if(settings.showConsolidation && consolidation.isConsolidating && consolidation.end >= rStart && consolidation.start <= rEnd) {
         const x1 = x(consolidation.start);
         const x2 = x(consolidation.end);
         const top = y(consolidation.high);
@@ -5159,7 +5289,7 @@ class ChartPanel {
         ctx.strokeRect(x1 + .5, top + .5, Math.max(2, x2 - x1), Math.max(2, bottom - top));
       }
       if(settings.showLabels && signal.side !== "neutral") {
-        const xx = x(data.length - 1);
+        const xx = x(rEnd - 1);
         const yy = y(signal.price);
         const label = `${signal.side === "buy" ? "COMPRA" : "VENTA"} ${signal.confidence}%`;
         ctx.fillStyle = rgba(color, 0.18);
@@ -5231,12 +5361,10 @@ class ChartPanel {
   }
   drawEMAOverlay(ctx, data, x, y){
     if(data.length < 2) return;
-    const useFull = this.candles.length >= data.length && this.candles.length > 0;
-    const fullData = useFull ? this.candles : data;
-    const dataStart = useFull ? Math.max(0, this.candles.indexOf(data[0])) : 0;
+    const dataStart = this._rStart || 0;
     visibleEmaItems().forEach(item => {
       const settings = getEmaSettingsFor(item);
-      const indicator = computeEMAIndicator(fullData, settings);
+      const indicator = cachedCompute(`ema:${item.id}:${this.index}`, this.candles, settings, computeEMAIndicator);
       const sl = (arr) => arr.slice(dataStart, dataStart + data.length);
       const off = settings.offset || 0;
       if(indicator.smoothing && indicator.stdev) {
@@ -5270,21 +5398,17 @@ class ChartPanel {
   }
   drawBibiruOverlay(ctx, data, x, y){
     if(data.length < 2) return;
-    // Calcular SMA sobre TODAS las velas para que no desaparezca al hacer zoom
-    const useFullData = this.candles.length >= data.length && this.candles.length > 0;
-    const allSrc = useFullData ? this.candles.map(bar => bar.c) : data.map(bar => bar.c);
-    const dataStart = useFullData ? Math.max(0, this.candles.indexOf(data[0])) : 0;
+    // SMA sobre todo el historico (con cache), cortada a la ventana de render
+    const dataStart = this._rStart || 0;
     visibleBibiruItems().forEach(item => {
       const settings = getBibiruSettingsFor(item);
       if(settings.showSma1) {
-        const allSma1 = smaSeries(allSrc, settings.sma1Length);
-        const sma1 = allSma1.slice(dataStart, dataStart + data.length);
-        this.drawSeriesLine(ctx, data, sma1, x, y, settings.sma1Color, settings.sma1Width || 2, 0);
+        const allSma1 = cachedCompute(`bibSma1:${item.id}:${this.index}:${settings.sma1Length}`, this.candles, null, c => smaSeries(c.map(bar => bar.c), settings.sma1Length));
+        this.drawSeriesLine(ctx, data, allSma1.slice(dataStart, dataStart + data.length), x, y, settings.sma1Color, settings.sma1Width || 2, 0);
       }
       if(settings.showSma2) {
-        const allSma2 = smaSeries(allSrc, settings.sma2Length);
-        const sma2 = allSma2.slice(dataStart, dataStart + data.length);
-        this.drawSeriesLine(ctx, data, sma2, x, y, settings.sma2Color, settings.sma2Width || 2, 0);
+        const allSma2 = cachedCompute(`bibSma2:${item.id}:${this.index}:${settings.sma2Length}`, this.candles, null, c => smaSeries(c.map(bar => bar.c), settings.sma2Length));
+        this.drawSeriesLine(ctx, data, allSma2.slice(dataStart, dataStart + data.length), x, y, settings.sma2Color, settings.sma2Width || 2, 0);
       }
     });
   }
@@ -5321,18 +5445,22 @@ class ChartPanel {
       ctx.lineTo(paneX + paneW, y0 + .5);
       ctx.stroke();
       
-      // ===== BARRAS DE VOLUMEN PLANAS =====
-      const volumes = data.map(bar => Number(bar.v) || 0);
-      const maxVol = Math.max(...volumes, 1);
+      // ===== BARRAS DE VOLUMEN PLANAS (mismo eje X que las velas) =====
+      const rStart = this._rStart || 0;
+      const sliceCandles = this.candles.slice(rStart, rStart + data.length);
+      const volumes = sliceCandles.map(bar => Number(bar.v) || 0);
+      let maxVol = 1;
+      for(let i = 0; i < volumes.length; i++) if(volumes[i] > maxVol) maxVol = volumes[i];
       const baseline = y0 + h - 4;
       const barMaxH = h - 18;
-      const candleW = clamp(w / Math.max(1, data.length) * .65, 3, 14);
-      
-      for(let i = 0; i < data.length; i++){
-        const bar = data[i];
+      const candleW = Math.max(1, Math.min(this.lastChart?.barW || 8, 16) * .68);
+
+      for(let i = 0; i < sliceCandles.length; i++){
+        const bar = sliceCandles[i];
         const vol = volumes[i];
         const barH = Math.max(1, (vol / maxVol) * barMaxH);
-        const xx = x0 + (i / Math.max(1, data.length - 1)) * w;
+        const xx = x(i);
+        if(xx < -20 || xx > mainW + 20) continue;
         
         // Color plano según dirección de la VELA
         const isBullCandle = bar.c >= bar.o;
@@ -5354,10 +5482,12 @@ class ChartPanel {
     });
   }
   drawMACDProOverlay(ctx, data, x, y, mainW){
+    const rStart = this._rStart || 0, rEnd = rStart + data.length;
     visibleMacdProItems().forEach((item, panelIndex) => {
       const settings = getMacdProSettingsFor(item);
-      if(!data || data.length < Math.max(settings.fastLength, settings.slowLength) + 5) return;
-      const result = computeMACDPro(data, settings);
+      if(!this.candles || this.candles.length < Math.max(settings.fastLength, settings.slowLength) + 5) return;
+      const fullRes = cachedCompute(`macdPro:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeMACDPro);
+      const result = {macd: fullRes.macd.slice(rStart, rEnd), signal: fullRes.signal.slice(rStart, rEnd), hist: fullRes.hist.slice(rStart, rEnd)};
       const mainH = this.lastScale?.mainH || this.el.clientHeight;
       const pane = this.lastChart?.stochPane || null;
       const stoch6Count = visibleRtcItems("rtcStoch6").length;
@@ -5369,7 +5499,7 @@ class ChartPanel {
       const paneX = 0, paneW = mainW;
       const x0 = this.lastChart?.plotLeftPad ?? 0;
       const w = this.lastChart?.plotW ?? Math.max(120, mainW - 48);
-      const mapX = i => x0 + (i / Math.max(1, data.length - 1)) * w;
+      const mapX = i => x(i);
       // Encontrar escala para MACD
       let maxVal = 0;
       result.macd.forEach(v => { if(Number.isFinite(v)) maxVal = Math.max(maxVal, Math.abs(v)); });
@@ -5390,7 +5520,7 @@ class ChartPanel {
       ctx.beginPath(); ctx.moveTo(paneX, sy(0)); ctx.lineTo(paneX + paneW, sy(0)); ctx.stroke();
       ctx.setLineDash([]);
       // Histograma
-      const halfCandleW = Math.max(1, clamp(w / Math.max(1, data.length) * .28, 1, 8));
+      const halfCandleW = Math.max(0.5, Math.min(this.lastChart?.barW || 8, 14) * .34);
       result.hist.forEach((value, i) => {
         if(!Number.isFinite(value)) return;
         const xx = mapX(i);
@@ -5421,8 +5551,8 @@ class ChartPanel {
       ctx.fillStyle = "rgba(146,147,154,.5)";
       ctx.fillText(`${settings.mode} (${settings.fastLength},${settings.slowLength},${settings.sigLength})`, x0 + 72, y0 + 14);
       // Valores actuales
-      const lastMacd = result.macd.at(-1);
-      const lastSig = result.signal.at(-1);
+      const lastMacd = fullRes.macd.at(-1);
+      const lastSig = fullRes.signal.at(-1);
       const lastHist = result.hist.at(-1);
       if(Number.isFinite(lastMacd)) {
         ctx.textAlign = "right";
@@ -5440,16 +5570,17 @@ class ChartPanel {
     });
   }
   draw(){
-    this.updateIndicatorUi();
+    this._drawQueued = false;
+    if(this._uiDirty) { this.updateIndicatorUi(); this._uiDirty = false; }
     const isMulti = layoutMode > 1;
-    const isActive = this.index === activeIndex;
     const left = isMulti ? 0 : 44;
     const right = isMulti ? 0 : 48;
     const top = 0, xH = 30, yW = 72;
     const totalH = this.el.clientHeight - top - xH;
     const stoch6Count = visibleRtcItems("rtcStoch6").length;
     const bibiruVolItems = visibleBibiruItems().filter(item => getBibiruSettingsFor(item).showVwap);
-    const macdProCount = visibleMacdProItems().length;
+    const macdProItems = visibleMacdProItems();
+    const macdProCount = macdProItems.length;
     const pinePaneItems = (() => {
       try { return visiblePineItems().filter(item => pineMetaOverlay(item) === false); }
       catch { return []; }
@@ -5460,66 +5591,61 @@ class ChartPanel {
       ? (bibiruVolItems.length > 0
         ? getBibiruSettingsFor(bibiruVolItems[0]).vwapHeight || 80
         : macdProCount > 0
-          ? (getMacdProSettingsFor(visibleMacdProItems()[0]).panelHeight || 130)
+          ? (getMacdProSettingsFor(macdProItems[0]).panelHeight || 130)
           : pinePaneItems.length > 0 ? clamp(Math.round(totalH * .22), 110, 180) : clamp(Math.round(totalH * .18), 112, 166))
       : 0;
-    const stochPaneH = Math.min(Math.round(totalH * .45), stochPaneUnit * stochPaneCount);
+    const stochPaneH = Math.min(Math.round(totalH * (isMulti ? .32 : .45)), stochPaneUnit * stochPaneCount);
     const mainW = this.el.clientWidth - left - right - yW;
     const mainH = totalH - stochPaneH;
     if(mainW <= 0 || mainH <= 48 || totalH <= 0 || this.candles.length < 2) return;
     const data = this.visibleCandles();
+    if(!data.length) return;
     const scale = this.scaleFor(data);
     this.lastScale = {...scale, mainH, totalH};
     const plotLeftPad = 0;
-    this.lastChart = {left, right, top, xH, yW, mainW, mainH, totalH, data, plotLeftPad, pineBase: stoch6Count + bibiruVolItems.length + macdProCount, stochPane: stochPaneH ? {y0: mainH, h: stochPaneH, count: stochPaneCount} : null};
-    const y = v => mainH - ((v - scale.lo) / scale.range) * mainH;
+    const plotW = Math.max(1, mainW - plotLeftPad);
+    // Unico modelo de coordenadas: xg(indice global) -> px. barW continuo (sin
+    // depender del redondeo de la ventana) para zoom y pan sin temblores.
     const rightBars = clamp(Number(designSettings.rightBars) || 0, 0, 40);
-    const isMultiPanel = layoutMode > 1;
-    const padBase = isMultiPanel ? 220 : 320;
-    // TRUCO REAL DE TRADINGVIEW: el area de trazado es TODO el ancho disponible.
-    // El offset derecho no es una zona muerta: son "velas fantasma" de espacio
-    // extra al final de la serie. Asi, al arrastrar, las velas SE DESLIZAN
-    // RIGIDAMENTE y siguen VISIBLES mientras cruzan la zona del offset hasta
-    // el eje (antes se re-escalian dentro de plotW y desaparecian en una
-    // pared invisible a media pantalla, como si quedaran atras del panel)
-    // Guarda: en paneles muy angostos, el margen cede para dejar >= 80px de velas
+    // Margen derecho estilo TradingView (~12% del ancho, 8-12 velas de aire)
+    const padBase = Math.round(Math.min(150, Math.max(40, mainW * 0.12)));
     const rightPad = Math.round(Math.min(
-      clamp(padBase + rightBars * 2, padBase, padBase + 40),
+      padBase + rightBars * 2,
       Math.max(0, mainW - 80)
     ));
-    const plotW = Math.max(1, mainW - plotLeftPad);
-    const xDenom = Math.max(1, data.length - 1);
+    const winStartF = this._winStartF ?? this._winStart ?? 0;
+    const visibleCountF = this._visibleCountF ?? data.length;
+    const xDenom = Math.max(1, visibleCountF - 1);
     const extraBars = rightPad * xDenom / Math.max(1, plotW - rightPad);
     const barW = plotW / (xDenom + extraBars);
-    // PAN RIGIDO (modelo TradingView): ademas de la ventana logica se dibujan
-    // las velas que estan ENTRANDO/SALIENDO por los bordes y cruzando la zona
-    // del offset. Asi ninguna vela desaparece a media pantalla al arrastrar:
-    // el canvas las recorta solo en el borde fisico del panel
-    const winStart = this._winStart || 0;
-    const winEnd = this._winEnd || data.length;
-    const spillL = 3;
-    const spillR = Math.ceil(extraBars) + 3;
-    const rStart = Math.max(0, winStart - spillL);
-    const rEnd = Math.min(this.candles.length, winEnd + spillR);
+    const xg = gi => plotLeftPad + (gi - winStartF) * barW;
+    const N = this.candles.length;
+    const spillL = 4, spillR = Math.ceil(extraBars) + 4;
+    const rStart = clamp(Math.floor(winStartF) - spillL, 0, N);
+    const rEnd = clamp(Math.max(rStart + 2, Math.ceil(winStartF + visibleCountF) + spillR), rStart, N);
     const rdata = this.candles.slice(rStart, rEnd);
-    // x  -> indices de la ventana logica (ejes, badge, header)
-    // xr -> indices del slice de render con desborde (velas e indicadores)
-    const x = i => plotLeftPad + i * barW;
-    const xr = i => plotLeftPad + (rStart + i - winStart) * barW;
-    this.lastChart.plotW = plotW;
-    this.lastChart.barW = barW;
+    // xr -> indices del slice de render con desborde (misma posicion que xg)
+    const xr = i => xg(rStart + i);
+    const winStart = this._winStart || 0;
+    const x = i => xg(winStart + i);
+    this._rStart = rStart;
+    this._xr = xr;
+    this._xg = xg;
+    const candleW = clamp(barW * .62, 2, 13);
+    this.lastChart = {
+      left, right, top, xH, yW, mainW, mainH, totalH, data, plotLeftPad, plotW, barW, rightPad,
+      candleW, winStartF, xg, xr, rStart, rEnd,
+      pineBase: stoch6Count + bibiruVolItems.length + macdProCount,
+      stochPane: stochPaneH ? {y0: mainH, h: stochPaneH, count: stochPaneCount} : null
+    };
+    const y = v => mainH - ((v - scale.lo) / scale.range) * mainH;
     const main = this.$("main");
     main.style.left = left + "px"; main.style.top = top + "px";
     const ctx = fitCanvas(main, mainW, totalH);
     ctx.fillStyle = designSettings.bgColor;
     ctx.fillRect(0,0,mainW,totalH);
     drawGrid(ctx, mainW, totalH);
-    const candleW = clamp(barW * .62, 3, 13);
-    // ── Prepass barcolor de Strategy JR V8 (igual que MACD Pro / Pine):
-    // se calcula UNA vez sobre el historico completo y alimenta el render
-    // base de velas; asi cada vela se dibuja UNA sola vez con su color y el
-    // repintado opaco encima (que dejaba velas blancas asomar al hacer zoom
-    // o en layouts de 6) desaparece por completo
+    // ── Prepass barcolor de Strategy JR V8 (con cache sobre el historico)
     this._jrPrepass = null;
     this._jrBarColors = null;
     const jrItemsPre = visibleRtcItems("strategyJrV8");
@@ -5527,7 +5653,7 @@ class ChartPanel {
       try {
         const jrItem = jrItemsPre[0];
         const jrSettings = getStrategyJrSettingsFor(jrItem);
-        this._jrPrepass = computeStrategyJr(this.candles, jrSettings);
+        this._jrPrepass = cachedCompute(`jrV8:${jrItem.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, jrSettings, computeStrategyJr);
         if(jrSettings.colorCandles){
           this._jrBarColors = this._jrPrepass.barColors;
         } else if(jrSettings.smcColorCandles){
@@ -5536,71 +5662,65 @@ class ChartPanel {
         }
       } catch(e) { this._jrPrepass = null; this._jrBarColors = null; }
     }
-    this.drawKillzones(ctx, rdata, scale, xr, y, mainW, candleW);
+    this.drawKillzones(ctx, y, xg, mainW, rStart, rEnd);
     this.drawOpeningPrices(ctx, rdata, xr, y, mainW);
-    // Pre-calcular colores MACD Pro para barcolorear velas
+    // Colores de barra de MACD Pro sobre historico completo (cacheados)
     const macdProBarColors = [];
-    const macdProItems_ = visibleMacdProItems();
-    if(macdProItems_.length > 0) {
-      macdProItems_.forEach(item => {
+    if(macdProCount > 0) {
+      macdProItems.forEach(item => {
         const settings = getMacdProSettingsFor(item);
-        if(rdata.length < Math.max(settings.fastLength, settings.slowLength) + 2) return;
-        const result = computeMACDPro(rdata, settings);
-        result.hist.forEach((value, i) => {
-          if(!Number.isFinite(value)) return;
-          const prev = result.hist[i - 1];
+        if(this.candles.length < Math.max(settings.fastLength, settings.slowLength) + 2) return;
+        const fullRes = cachedCompute(`macdPro:${item.id}:${this.index}:${this.tf}:${this.symbolKey}`, this.candles, settings, computeMACDPro);
+        const hist = fullRes.hist.slice(rStart, rEnd);
+        for(let i = 0; i < hist.length; i++) {
+          const value = hist[i];
+          if(!Number.isFinite(value)) continue;
+          const prev = i > 0 ? hist[i - 1] : fullRes.hist[rStart - 1];
           let color;
           if(value > 0) {
             color = (Number.isFinite(prev) && value > prev) ? settings.growAboveColor : settings.fallAboveColor;
           } else {
             color = (Number.isFinite(prev) && value > prev) ? settings.growBelowColor : settings.fallBelowColor;
           }
-          // Guardar el color con más prioridad (último indicador gana)
           macdProBarColors[i] = color;
-        });
+        }
       });
     }
     try { this.drawPineBarColorPrepass(rdata); } catch(e) { this._pineBarColors = []; }
     const pineBarColors = this._pineBarColors || [];
     const jrBarColors = this._jrBarColors || null;
-    rdata.forEach((p,i) => {
-      const xx = xr(i), yo = y(p.o), yc = y(p.c), yh = y(p.h), yl = y(p.l);
-      const style = {...candleStyle(p, rdata[i - 1])};
-      // Aplicar barcolor de MACD Pro si existe
+    const wickEnabled = !!designSettings.wickEnabled, bodyEnabled = !!designSettings.bodyEnabled, borderEnabled = !!designSettings.borderEnabled;
+    for(let i = 0; i < rdata.length; i++) {
+      const p = rdata[i];
+      const xx = xr(i);
+      if(xx < -candleW || xx > mainW + candleW) continue;
+      const yo = y(p.o), yc = y(p.c), yh = y(p.h), yl = y(p.l);
+      const baseStyle = candleStyle(p, rdata[i - 1] || p);
+      let bodyColor = baseStyle.body, borderColor = baseStyle.border, wickColor = baseStyle.wick;
       if(macdProBarColors[i]) {
-        style.body = macdProBarColors[i];
-        style.border = macdProBarColors[i];
-        style.wick = macdProBarColors[i];
+        bodyColor = borderColor = wickColor = macdProBarColors[i];
+      } else if(pineBarColors[i]) {
+        bodyColor = borderColor = wickColor = pineBarColors[i];
+      } else if(jrBarColors && jrBarColors[rStart + i]) {
+        bodyColor = borderColor = wickColor = jrBarColors[rStart + i];
       }
-      // Aplicar barcolor() de scripts Pine
-      else if(pineBarColors[i]) {
-        style.body = pineBarColors[i];
-        style.border = pineBarColors[i];
-        style.wick = pineBarColors[i];
-      }
-      // Aplicar barcolor de Strategy JR V8 (EMA 5/22 o velas por trend SMC)
-      else if(jrBarColors && jrBarColors[rStart + i]) {
-        style.body = jrBarColors[rStart + i];
-        style.border = jrBarColors[rStart + i];
-        style.wick = jrBarColors[rStart + i];
-      }
-      if(designSettings.wickEnabled) {
-        ctx.strokeStyle = style.wick;
-        ctx.beginPath(); ctx.moveTo(xx,yh); ctx.lineTo(xx,yl); ctx.stroke();
+      if(wickEnabled) {
+        ctx.strokeStyle = wickColor;
+        ctx.beginPath(); ctx.moveTo(xx, yh); ctx.lineTo(xx, yl); ctx.stroke();
       }
       const topBody = Math.min(yo,yc), bodyH = Math.max(1, Math.abs(yc - yo));
-      if(designSettings.bodyEnabled) {
-        ctx.fillStyle = style.body;
+      if(bodyEnabled) {
+        ctx.fillStyle = bodyColor;
         ctx.fillRect(xx - candleW / 2, topBody, candleW, bodyH);
       }
-      if(designSettings.borderEnabled) {
-        ctx.strokeStyle = style.border;
+      if(borderEnabled) {
+        ctx.strokeStyle = borderColor;
         ctx.strokeRect(xx - candleW / 2, topBody, candleW, bodyH);
       }
-    });
+    }
     this.drawSMFCloudOverlay(ctx, rdata, xr, y, mainW, candleW);
     this.drawStrategyJrOverlay(ctx, rdata, xr, y, mainW, candleW, xr, rStart);
-    this.drawRtcStrategyOverlay(ctx, rdata, xr, y, mainW);
+    this.drawRtcStrategyOverlay(ctx, xg, y, mainW, rStart, rEnd);
     this.drawRtcStochOverlay(ctx, rdata, xr, y, mainW);
     this.drawRtcStoch6Overlay(ctx, rdata, xr, y, mainW);
     this.drawRtcScreener(ctx, data, mainW);
@@ -5609,34 +5729,27 @@ class ChartPanel {
     this.drawBibiruVwapOverlay(ctx, rdata, xr, y, mainW);
     this.drawMACDProOverlay(ctx, rdata, xr, y, mainW);
     this.drawDisplacementOverlay(ctx, rdata, xr, y, mainW, candleW);
-    this.drawSmartSignalOverlay(ctx, rdata, xr, y, mainW);
+    this.drawSmartSignalOverlay(ctx, xg, y, mainW);
     this.drawPineOverlays(ctx, rdata, xr, y, mainW, candleW);
-    this.drawAlertLines(data, y, mainH, mainW);
-    const last = data[data.length - 1], prev = data.length > 1 ? data[data.length - 2] : last;
+    this.drawAlertLines(y, mainH, mainW);
+    const last = this.candles[this._winEnd - 1] || data[data.length - 1];
+    const lastGi = (this._winEnd || N) - 1;
+    const prev = lastGi > 0 ? this.candles[lastGi - 1] : last;
     this.updateHeader(last, prev);
     const lastY = clamp(y(last.c), 1, mainH - 1);
-    // TRUCO TRADINGVIEW #2: el badge de precio NUNCA se corta. Cuando el precio
-    // queda pegado al borde (o fuera del rango visible tras desplazar con el
-    // mouse), la etiqueta se ANCLA al borde en vez de centrarse ahi y quedar
-    // recortada por overflow:hidden del panel
     const badgeY = clamp(y(last.c), 16, mainH - 16);
     const pline = this.$("pline");
     pline.style.top = Math.round(lastY) + "px";
-    // Estilo TradingView: la linea nace en la ULTIMA vela visible y llega hasta
-    // el eje de precio (no cruza todo el grafico) -> el precio queda siempre
-    // "conectado" a su vela, tambien al desplazar con el mouse
-    pline.style.left = Math.round(left + (data.length - 1) * barW) + "px";
+    pline.style.left = Math.round(left + xg(lastGi)) + "px";
     pline.style.right = (right + yW - 1) + "px";
-    // Color dinámico según dirección de la vela (alcista=verde, bajista=rojo)
     const isBull = last.c >= last.o;
     const dc = isBull ? "#26a69a" : "#ef5350";
-    const dt = "#ffffff";
     pline.style.background = `repeating-linear-gradient(90deg,${rgba(dc, .92)} 0,${rgba(dc, .92)} 2px,transparent 2px,transparent 4px)`;
     const pb = this.$("pb");
     pb.style.top = Math.round(badgeY) + "px";
     pb.style.right = (right + 6) + "px";
     pb.style.background = dc;
-    pb.style.color = dt;
+    pb.style.color = "#ffffff";
     pb.style.border = `1px solid ${dc}`;
     pb.style.boxShadow = `0 0 10px ${rgba(dc, .2)}`;
     pb.innerHTML = `<span>${fmtPrice(last.c)}</span><span class="cd">${countdownText(this.tf)}</span>`;
@@ -5647,7 +5760,8 @@ class ChartPanel {
     yctx.strokeStyle = designSettings.axisLine;
     yctx.beginPath(); yctx.moveTo(.5,0); yctx.lineTo(.5,totalH + xH); yctx.stroke();
     yctx.font = `${clamp(Number(designSettings.axisSize) || 12, 9, 18)}px 'JetBrains Mono', monospace`; yctx.textAlign = "right";
-    for(let i=1;i<=8;i++){ const yy = Math.round(mainH / 8 * i); const val = scale.hi - scale.range / 8 * i; yctx.fillStyle = designSettings.axisText; yctx.fillText(fmtPrice(val), yW - 8, clamp(yy + 4, 12, mainH - 3)); }
+    const yTicks = clamp(Math.floor(mainH / 34), 2, 8);
+    for(let i=1;i<=yTicks;i++){ const yy = Math.round(mainH / yTicks * i); const val = scale.hi - scale.range / yTicks * i; yctx.fillStyle = designSettings.axisText; yctx.fillText(fmtPrice(val), yW - 8, clamp(yy + 4, 12, mainH - 3)); }
     const xCanvas = this.$("xaxis");
     xCanvas.style.left = left + "px"; xCanvas.style.top = totalH + "px";
     const xctx = fitCanvas(xCanvas, mainW + yW, xH);
@@ -5656,86 +5770,122 @@ class ChartPanel {
     xctx.beginPath(); xctx.moveTo(0,.5); xctx.lineTo(mainW,.5); xctx.stroke();
     xctx.font = `${clamp(Number(designSettings.axisSize) || 11, 9, 18)}px 'JetBrains Mono', monospace`; xctx.textAlign = "center"; xctx.fillStyle = designSettings.axisText;
     const seen = {};
-    for(let i=0;i<=6;i++){ const idx = Math.round(i / 6 * (data.length - 1)); const label = fmtTime(data[idx].t, this.tf); if(seen[label]) continue; seen[label]=true;     xctx.fillText(label, clamp(x(idx), 24, mainW - 28), 22);
+    let lastLabelX = -999;
+    for(let i=0;i<=6;i++){
+      const idx = Math.round(i / 6 * (data.length - 1));
+      const label = fmtTime(data[idx].t, this.tf);
+      if(seen[label]) continue;
+      const lx = clamp(x(idx), 24, mainW - 28);
+      if(lx - lastLabelX < 68) continue;
+      seen[label]=true; lastLabelX = lx;
+      xctx.fillText(label, lx, 22);
     }
   }
-  drawAlertLines(data, y, mainH, mainW){
-    this.el.querySelectorAll(".alert-line,.alert-label,.alert-control").forEach(node => node.remove());
+  requestDraw(){
+    this._drawQueued = true;
+    if(this._rafId) return;
+    this._rafId = requestAnimationFrame(() => {
+      this._rafId = null;
+      if(this.index >= layoutMode || this.candles.length < 2) return;
+      this.draw();
+    });
+  }
+  drawAlertLines(y, mainH, mainW){
+    // DOM incremental: crear una vez por alerta y solo actualizar posicion/texto
+    if(!this._alertDom) this._alertDom = new Map();
     const panelSymbol = designSettings.syncSymbol ? activeSymbolKey : (this.symbolKey || activeSymbolKey);
+    const seenIds = new Set();
     alerts.filter(alert => alert.active !== false).forEach(alert => {
       if(alertSymbolKey(alert.symbol) !== alertSymbolKey(panelSymbol)) return;
       const yy = y(alert.value);
-      if(yy < 0 || yy > mainH) return;
-      const line = document.createElement("div");
-      line.className = "alert-line";
-      line.dataset.alertId = alert.id;
-      line.style.top = Math.round(yy) + "px";
-      line.style.right = "72px";
-      line.title = "Doble clic para configurar. Arrastra para mover.";
-      const label = document.createElement("div");
-      label.className = "alert-label";
-      label.dataset.alertId = alert.id;
-      label.style.top = Math.round(yy) + "px";
-      label.textContent = fmtPrice(alert.value);
-      label.title = "Doble clic para configurar. Arrastra para mover.";
-      const control = document.createElement("div");
-      control.className = "alert-control";
-      control.dataset.alertId = alert.id;
-      control.style.top = Math.round(yy) + "px";
-      control.innerHTML = `<span>${(alert.message || `NAS100 Cruce ${fmtPrice(alert.value)}`).replace(/</g,"&lt;")}</span><button class="alert-delete" title="Eliminar alerta">✕</button>`;
-      let hideTimer = null;
-      const showControl = () => {
-        clearTimeout(hideTimer);
-        control.classList.add("visible");
-      };
-      const hideControl = () => {
-        hideTimer = setTimeout(() => control.classList.remove("visible"), 220);
-      };
-      [line, label, control].forEach(node => {
-        node.onmouseenter = showControl;
-        node.onmouseleave = hideControl;
-      });
-      control.querySelector(".alert-delete").onclick = event => {
-        event.preventDefault();
-        event.stopPropagation();
-        deleteAlert(alert.id);
-      };
-      [line, label].forEach(node => {
-        node.ondblclick = event => {
+      const key = String(alert.id);
+      let entry = this._alertDom.get(key);
+      if(!entry) {
+        const line = document.createElement("div");
+        line.className = "alert-line";
+        line.dataset.alertId = alert.id;
+        line.style.right = "72px";
+        line.title = "Doble clic para configurar. Arrastra para mover.";
+        const label = document.createElement("div");
+        label.className = "alert-label";
+        label.dataset.alertId = alert.id;
+        label.title = "Doble clic para configurar. Arrastra para mover.";
+        const control = document.createElement("div");
+        control.className = "alert-control";
+        control.dataset.alertId = alert.id;
+        control.innerHTML = `<span></span><button class="alert-delete" title="Eliminar alerta">✕</button>`;
+        let hideTimer = null;
+        const showControl = () => { clearTimeout(hideTimer); control.classList.add("visible"); };
+        const hideControl = () => { hideTimer = setTimeout(() => control.classList.remove("visible"), 220); };
+        [line, label, control].forEach(node => { node.onmouseenter = showControl; node.onmouseleave = hideControl; });
+        control.querySelector(".alert-delete").onclick = event => {
           event.preventDefault();
           event.stopPropagation();
-          alertDrag = null;
-          document.body.style.cursor = "";
-          openAlertModal(alert.value, alert.id);
+          deleteAlert(alert.id);
         };
-      });
-      this.el.append(line, label, control);
+        [line, label].forEach(node => {
+          node.ondblclick = event => {
+            event.preventDefault();
+            event.stopPropagation();
+            alertDrag = null;
+            document.body.style.cursor = "";
+            const fresh = alerts.find(a => String(a.id) === key) || alert;
+            openAlertModal(fresh.value, fresh.id);
+          };
+        });
+        this.el.append(line, label, control);
+        entry = {line, label, control, top:null, text:null, msg:null};
+        this._alertDom.set(key, entry);
+      }
+      seenIds.add(key);
+      const vis = yy >= 0 && yy <= mainH;
+      entry.line.style.display = entry.label.style.display = entry.control.style.display = vis ? "" : "none";
+      if(!vis) return;
+      const topPx = Math.round(yy) + "px";
+      if(entry.top !== topPx) {
+        entry.line.style.top = entry.label.style.top = entry.control.style.top = topPx;
+        entry.top = topPx;
+      }
+      const txt = fmtPrice(alert.value);
+      if(entry.text !== txt) { entry.label.textContent = txt; entry.text = txt; }
+      const msg = alert.message || `NAS100 Cruce ${txt}`;
+      if(entry.msg !== msg) { entry.control.querySelector("span").textContent = msg; entry.msg = msg; }
+    });
+    this._alertDom.forEach((entry, key) => {
+      if(!seenIds.has(key)) {
+        entry.line.remove(); entry.label.remove(); entry.control.remove();
+        this._alertDom.delete(key);
+      }
     });
   }
   animateZoom(){
     if(this.view.zoomFrame) return;
     const step = () => {
-      this.view.xZoom += (this.view.targetXZoom - this.view.xZoom) * .22;
-      this.view.yZoom += (this.view.targetYZoom - this.view.yZoom) * .22;
-      if(Math.abs(this.view.targetXZoom - this.view.xZoom) < .003) this.view.xZoom = this.view.targetXZoom;
-      if(Math.abs(this.view.targetYZoom - this.view.yZoom) < .003) this.view.yZoom = this.view.targetYZoom;
-      this.draw();
-      if(this.view.xZoom !== this.view.targetXZoom || this.view.yZoom !== this.view.targetYZoom) this.view.zoomFrame = requestAnimationFrame(step);
-      else this.view.zoomFrame = null;
+      const v = this.view;
+      v.xZoom += (v.targetXZoom - v.xZoom) * .26;
+      v.yZoom += (v.targetYZoom - v.yZoom) * .26;
+      if(Math.abs(v.targetXZoom - v.xZoom) < .002) v.xZoom = v.targetXZoom;
+      if(Math.abs(v.targetYZoom - v.yZoom) < .002) v.yZoom = v.targetYZoom;
+      if(layoutMode > 1) syncXViewFrom(this);
+      this.requestDraw();
+      if(v.xZoom !== v.targetXZoom || v.yZoom !== v.targetYZoom) v.zoomFrame = requestAnimationFrame(step);
+      else v.zoomFrame = null;
     };
     this.view.zoomFrame = requestAnimationFrame(step);
   }
   handleNav(action){
-    const targets = designSettings.syncRange ? panels : [this];
-    targets.forEach(panel => {
-      if(action === "zoom-in") panel.view.targetXZoom = clamp((panel.view.targetXZoom || panel.view.xZoom) * 1.18, 1, 80);
-      if(action === "zoom-out") panel.view.targetXZoom = clamp((panel.view.targetXZoom || panel.view.xZoom) / 1.18, 1, 80);
-      if(action === "left") panel.view.xOffset = clamp((panel.view.xOffset || 0) + Math.max(3, Math.round(panel.visibleCandles().length * .12)), 0, panel.candles.length);
-      if(action === "right") panel.view.xOffset = clamp((panel.view.xOffset || 0) - Math.max(3, Math.round(panel.visibleCandles().length * .12)), 0, panel.candles.length);
-      if(action === "reset") panel.resetView();
-      if(action === "zoom-in" || action === "zoom-out") panel.animateZoom();
-      else panel.draw();
-    });
+    this.view.visibleCache = null;
+    if(action === "zoom-in") this.view.targetXZoom = clamp((this.view.targetXZoom || this.view.xZoom) * 1.18, 1, 80);
+    if(action === "zoom-out") this.view.targetXZoom = clamp((this.view.targetXZoom || this.view.xZoom) / 1.18, 1, 80);
+    const vis = this.visibleCandles().length;
+    if(action === "left") this.view.xOffset = clamp((this.view.xOffset || 0) + Math.max(3, vis * .12), 0, this.candles.length);
+    if(action === "right") this.view.xOffset = clamp((this.view.xOffset || 0) - Math.max(3, vis * .12), 0, this.candles.length);
+    if(action === "reset") panels.slice(0, layoutMode).forEach(p => p.resetView());
+    if(action === "zoom-in" || action === "zoom-out") this.animateZoom();
+    else {
+      if(layoutMode > 1) syncXViewFrom(this);
+      this.requestDraw();
+    }
   }
   wire(){
     this.el.addEventListener("contextmenu", e => {
@@ -5750,7 +5900,10 @@ class ChartPanel {
       this.updateCrosshair(e.clientX, e.clientY);
     });
     this.el.addEventListener("mouseleave", () => {
-      if(!this.drag && !this.axisDrag && !alertDrag) this.hideCrosshair();
+      if(!this.drag && !this.axisDrag && !alertDrag) {
+        this.hideCrosshair();
+        if(layoutMode > 1) panels.slice(0, layoutMode).forEach(p => { if(p !== this) p.hideCrosshair(); });
+      }
     });
     this.el.addEventListener("wheel", e => {
       e.preventDefault();
@@ -5758,7 +5911,7 @@ class ChartPanel {
       const x = e.clientX - rect.left;
       const factor = clamp(Math.exp(-e.deltaY / 2200), .90, 1.10);
       if(x > rect.width - 115) this.view.targetYZoom = clamp(this.view.targetYZoom * factor, .45, 8);
-      else { this.view.targetXZoom = clamp(this.view.targetXZoom * factor, 1, 55); this.view.xOffset = Math.round((this.view.xOffset || 0) * factor); if(e.deltaY > 0) this.view.targetYZoom = 1; }
+      else { this.view.targetXZoom = clamp(this.view.targetXZoom * factor, 1, 200); if(e.deltaY > 0) this.view.targetYZoom = 1; }
       this.animateZoom();
     }, {passive:false});
     this.el.addEventListener("mousedown", e => {
@@ -5794,7 +5947,7 @@ class ChartPanel {
         return;
       }
       const data = this.visibleCandles();
-      this.drag = {x:e.clientX, y:e.clientY, offset:this.view.xOffset || 0, yOffset:this.view.yOffset || 0, total:this.candles.length, visible:data.length, width:Math.max(1, this.el.clientWidth - 160), height:Math.max(1, rect.height - 34)};
+      this.drag = {x:e.clientX, y:e.clientY, offset:this.view.xOffset || 0, yOffset:this.view.yOffset || 0, total:this.candles.length, visible:data.length, barW:this.lastChart?.barW || 8, width:Math.max(1, this.el.clientWidth - 160), height:Math.max(1, rect.height - 34)};
       // ocultar los botones flotantes mientras se arrastran las velas
       this.el.classList.add("dragging-view");
     });
@@ -5807,8 +5960,8 @@ class ChartPanel {
         if(alert) openAlertModal(alert.value, alert.id);
         return;
       }
-      this.resetView();
-      this.draw();
+      panels.slice(0, layoutMode).forEach(p => p.resetView());
+      redrawAll();
     });
     this.el.querySelectorAll(".mini[data-nav]").forEach(btn => {
       btn.addEventListener("click", event => {
@@ -5876,9 +6029,39 @@ function setLayout(mode, skipLoad){
   else setActivePanel(activeIndex);
   applyWatchlistOpen();
   if(!skipLoad) panels.slice(0, preset.cells).forEach(p => { if(!p.candles.length) p.loadData(); else p.draw(); });
+  if(preset.cells > 1 && panels[activeIndex]) syncXViewFrom(panels[activeIndex]);
 }
 function redrawAll(){
-  panels.slice(0, layoutMode).forEach(p => p.draw());
+  panels.slice(0, layoutMode).forEach(p => { p._uiDirty = true; p.requestDraw(); });
+}
+// Propaga la ventana X por TIEMPO a todos los paneles visibles (como TradingView),
+// aunque tengan distinto timeframe. El eje Y queda independiente por panel.
+let _syncingView = false;
+function syncXViewFrom(src){
+  if(_syncingView || !src || src.index >= layoutMode || src.candles.length < 2) return;
+  _syncingView = true;
+  try {
+    const N = src.candles.length;
+    const endF = N - (src.view.xOffset || 0);
+    const visF = Math.min(N, Math.max(2, N / Math.max(1, src.view.xZoom || 1)));
+    const tLeft = interpTimeAtIndex(src.candles, endF - visF);
+    const tRight = interpTimeAtIndex(src.candles, endF);
+    panels.slice(0, layoutMode).forEach(p => {
+      if(p === src || p.candles.length < 2) return;
+      const Nt = p.candles.length;
+      // Mapeo por interpolacion directa de tiempo -> indice: ignora fines de
+      // semana/feriados y alinea AMBOS bordes (izquierdo y derecho).
+      const gStart = interpIndexAtTime(p.candles, tLeft);
+      const gEnd = interpIndexAtTime(p.candles, tRight);
+      const visT = clamp(gEnd - gStart, 2, Nt);
+      const endFt = clamp(gStart + visT, visT, Nt);
+      const offT = clamp(Nt - endFt, 0, Math.max(0, Nt - visT));
+      const zoomT = clamp(Nt / Math.max(2, visT), 1, 200);
+      p.view.xOffset = offT;
+      p.view.xZoom = p.view.targetXZoom = zoomT;
+      p.requestDraw();
+    });
+  } finally { _syncingView = false; }
 }
 function designSnapshot(){
   const copy = {...designSettings};
@@ -7057,6 +7240,7 @@ function loadIndicatorSettings(){
   } catch {}
 }
 function saveIndicatorSettings(){
+  panels.forEach(p => { p._uiDirty = true; });
   localStorage.setItem("nas100IndicatorSettings", JSON.stringify({
     ...indicatorSettings,
     showKillzones,
@@ -7886,7 +8070,7 @@ function init(){
           const nextZoom = clamp(panel.axisDrag.startZoom * Math.exp(delta / 190), .4, 20);
           panel.view.yZoom = nextZoom;
           panel.view.targetYZoom = nextZoom;
-          panel.draw();
+          panel.requestDraw();
           return;
         }
         if(panel.axisDrag.type === "x") {
@@ -7895,18 +8079,21 @@ function init(){
           const nextZoom = clamp(panel.axisDrag.startZoom * factor, 1, 80);
           panel.view.xZoom = nextZoom;
           panel.view.targetXZoom = nextZoom;
-          panel.view.xOffset = clamp(Math.round(panel.axisDrag.startOffset * factor), 0, panel.candles.length);
-          panel.draw();
+          panel.view.xOffset = clamp(panel.axisDrag.startOffset * factor, 0, panel.candles.length);
+          if(layoutMode > 1) syncXViewFrom(panel);
+          panel.requestDraw();
           return;
         }
       }
       if(!panel.drag) return;
       panel.hideCrosshair();
-      const barsPerPx = panel.drag.visible / panel.drag.width;
-      panel.view.xOffset = clamp(panel.drag.offset + (e.clientX - panel.drag.x) * barsPerPx, 0, Math.max(0, panel.drag.total - panel.drag.visible));
+      const barW = panel.drag.barW || (panel.drag.width / Math.max(1, panel.drag.visible));
+      const maxOff = Math.max(0, panel.drag.total - 20);
+      panel.view.xOffset = clamp(panel.drag.offset + (e.clientX - panel.drag.x) / barW, 0, maxOff);
       const yMove = (e.clientY - panel.drag.y) / panel.drag.height;
       panel.view.yOffset = clamp(panel.drag.yOffset + yMove, -1.5, 1.5);
-      panel.draw();
+      if(layoutMode > 1) syncXViewFrom(panel);
+      panel.requestDraw();
     });
   });
   window.addEventListener("mouseup", () => {
@@ -7927,7 +8114,7 @@ function init(){
     });
     document.body.style.cursor = "";
   });
-  window.addEventListener("resize", () => panels.forEach(p => p.draw()));
+  window.addEventListener("resize", () => panels.forEach(p => p.requestDraw()));
   setInterval(() => {
     panels.slice(0, layoutMode).forEach(p => p.loadData());
     refreshWatchlistQuotes();
@@ -10058,7 +10245,7 @@ function applyPineSettings(){
 // ===================================================================
 ChartPanel.prototype.pineWindow = function(data){
   const useFull = this.candles.length >= data.length && this.candles.length > 0;
-  return { fullData: useFull ? this.candles : data, dataStart: useFull ? Math.max(0, this.candles.indexOf(data[0])) : 0 };
+  return { fullData: useFull ? this.candles : data, dataStart: useFull ? (this._rStart || 0) : 0 };
 };
 const PINE_SIZE_PX = { tiny: 6, small: 8, normal: 10, large: 12, huge: 16 };
 ChartPanel.prototype.drawPineBarColorPrepass = function(data){
@@ -10105,7 +10292,7 @@ ChartPanel.prototype.pineDrawSeries = function(ctx, data, values, colors, x, y, 
   const lineColor = "#787B86";
   if(style === "histogram" || style === "columns"){
     const base = y(0) >= 0 && y(0) <= mainH ? y(0) : mainH;
-    const w = Math.max(1, Math.min(10, (this.lastChart?.plotW || 100) / Math.max(1, data.length) * .66));
+    const w = Math.max(1, Math.min(10, (this.lastChart?.barW || 8) * .66));
     data.forEach((_, i) => {
       const v = values[i + 0];
       const c = colors[i] || lineColor;
@@ -10371,10 +10558,13 @@ ChartPanel.prototype.drawPineArrows = function(ctx, data, values, colors, x, y){
 };
 ChartPanel.prototype.drawPineMarks = function(ctx, data, marks, x, y){
   if(!marks || !marks.length) return;
+  // m.bar es indice GLOBAL del historico: convertir a indice local del slice
+  const rStart = this._rStart || 0;
   marks.forEach(m => {
-    if(m.bar < 0 || m.bar >= data.length) return;
-    const bar = data[m.bar];
-    const xx = x(m.bar);
+    const li = m.bar - rStart;
+    if(li < 0 || li >= data.length) return;
+    const bar = data[li];
+    const xx = x(li);
     const isEntry = m.type === "entry";
     const c = isEntry ? (m.dir === "long" ? "#089981" : "#F23645") : "#C0C0C0";
     const styleGlyph = isEntry ? (m.dir === "long" ? "labelup" : "labeldown") : "xcross";
@@ -10420,7 +10610,7 @@ ChartPanel.prototype.drawPineSubPane = function(ctx, data, sl, x, mainW, item, r
   const sy = v => y0 + 4 + (1 - (v - lo) / (hi - lo)) * (h - 8);
   const x0 = this.lastChart?.plotLeftPad ?? 0;
   const w = this.lastChart?.plotW ?? mainW;
-  const mapX = i => x0 + (i / Math.max(1, data.length - 1)) * w;
+  const mapX = i => x(i);
   ctx.save();
   ctx.fillStyle = rgba(designSettings.bgColor, .97);
   ctx.fillRect(0, y0, mainW, h);
@@ -10433,7 +10623,7 @@ ChartPanel.prototype.drawPineSubPane = function(ctx, data, sl, x, mainW, item, r
     if(!c) return;
     const alphaInfo = pineCssAlpha(c);
     ctx.globalAlpha = alphaInfo < 0.98 ? 1 : 0.10;
-    const halfW = Math.max(1, (w / Math.max(1, data.length)) * 0.8);
+    const halfW = Math.max(0.5, Math.min(this.lastChart?.barW || 8, 16) * 0.4);
     ctx.fillStyle = c;
     ctx.fillRect(mapX(i) - halfW, y0, halfW * 2, h);
   });
@@ -10465,7 +10655,7 @@ ChartPanel.prototype.drawPineSubPane = function(ctx, data, sl, x, mainW, item, r
   plots.forEach(o => {
     const syWrap = o.style === "histogram" || o.style === "columns" ? (v => { const zero = 0 >= lo && 0 <= hi ? sy(0) : y0 + h - 4; const vv = sy(v); return v >= 0 ? { y0: vv, y1: zero } : { y0: zero, y1: vv }; }) : null;
     if(syWrap){
-      const w2 = Math.max(1, Math.min(10, w / Math.max(1, data.length) * .66));
+      const w2 = Math.max(1, Math.min(10, (this.lastChart?.barW || 8) * .66));
       sl(o.values).forEach((v, i) => {
         if(!Number.isFinite(v)) return;
         const r = syWrap(v);
@@ -10553,13 +10743,15 @@ ChartPanel.prototype.drawPineSubPane = function(ctx, data, sl, x, mainW, item, r
   ctx.restore();
 };
 ChartPanel.prototype.drawPineMarksPane = function(ctx, data, marks, mapX, y0, h){
+  const rStart = this._rStart || 0;
   (marks || []).forEach(m => {
-    if(m.bar < 0 || m.bar >= data.length) return;
+    const li = m.bar - rStart;
+    if(li < 0 || li >= data.length) return;
     const isEntry = m.type === "entry";
     const c = isEntry ? (m.dir === "long" ? "#089981" : "#F23645") : "#C0C0C0";
     ctx.fillStyle = c;
     ctx.strokeStyle = c;
-    pineDrawGlyph(ctx, isEntry ? (m.dir === "long" ? "labelup" : "labeldown") : "xcross", mapX(m.bar), isEntry ? y0 + h / 2 : y0 + h / 2, 8, "");
+    pineDrawGlyph(ctx, isEntry ? (m.dir === "long" ? "labelup" : "labeldown") : "xcross", mapX(li), isEntry ? y0 + h / 2 : y0 + h / 2, 8, "");
   });
 };
 // alpha de un color CSS rgba/hex

@@ -1433,7 +1433,7 @@ let priceCenter=0; // Center price for zoom
   
   document.querySelectorAll("[data-tab]").forEach(t=>t.onclick=()=>{document.querySelectorAll("[data-tab]").forEach(x=>x.classList.remove("active"));t.classList.add("active");S.tab=t.dataset.tab;renderTrades()});
   document.addEventListener("keydown",e=>{if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT")return;if(e.code==="Space"){e.preventDefault();togglePlay()}if(e.code==="ArrowRight"){e.preventDefault();stepFwd()}if(e.code==="ArrowLeft"){e.preventDefault();stepBack()}if(e.code==="Escape"){exitMode();S.selectedTrade=null;$("editSection").style.display="none";render()}});
-  window.addEventListener("resize",()=>{if(S.loaded)drawChart()});
+  window.addEventListener("resize",()=>{if(S.loaded)requestDrawChart()});
 
   const cw=$("chartWrap");
 
@@ -1450,13 +1450,16 @@ let priceCenter=0; // Center price for zoom
     const factor=e.deltaY>0?0.9:1.1;
     const newZoom=clamp(S.zoom*factor,0.2,50);
     
-    // Adjust panX so the candle under cursor stays in place
-    const oldVisCount=Math.max(10,Math.round(S.candles.length/S.zoom));
-    const newVisCount=Math.max(10,Math.round(S.candles.length/newZoom));
-    const cursorCandle=S.candles.length-S.panX-(1-mouseFrac)*oldVisCount;
-    S.panX=Math.round(S.candles.length-cursorCandle-(1-mouseFrac)*newVisCount);
-    S.panX=Math.max(0,S.panX);
+    // Mantener la vela bajo el cursor quieta (offset fraccionario, sin saltos)
+    const oldTotal=(chartCoords.cW+chartCoords.gap)||8.5;
+    const oldVisF=Math.max(3,plotW/oldTotal);
+    const oldEnd=S.idx+1-S.panX;
+    const cursorCandle=oldEnd-oldVisF+(1-mouseFrac)*oldVisF;
     S.zoom=newZoom;
+    const newCW=Math.max(1.5,Math.min(25,7*S.zoom));
+    const newTotal=newCW+Math.max(0.2,newCW*0.22);
+    const newVisF=Math.max(3,Math.min(S.idx+1,plotW/newTotal));
+    S.panX=Math.max(0,S.idx+1-(cursorCandle-(1-mouseFrac)*newVisF));
     
     // Also zoom price axis centered on cursor
     const my=e.clientY-rect.top;
@@ -1464,7 +1467,7 @@ let priceCenter=0; // Center price for zoom
     const priceFrac=clamp((my-2)/plotH,0,1);
     priceScale=clamp(priceScale/factor,0.1,10);
     
-    drawChart();
+    requestDrawChart();
   },{passive:false});
 
   // MOUSE events - TradingView style
@@ -1494,7 +1497,7 @@ let priceCenter=0; // Center price for zoom
     // Pan (drag on chart area)
     S.dragType="pan";
     S._dx=e.clientX;S._dp=S.panX;
-    S._dy=e.clientY;S._dlo=chartPlot.lo;S._dhi=chartPlot.hi;
+    S._dy=e.clientY;S._dvPan=vPanOffset;S._dlo=chartPlot.lo;S._dhi=chartPlot.hi;
     cw.style.cursor="grabbing";
   });
   
@@ -1514,8 +1517,8 @@ let priceCenter=0; // Center price for zoom
       const {plotL,plotR,plotH,data}=chartCoords;
       if(mx>=plotL&&mx<=plotR&&my>=2&&my<=plotH+2){
         crosshair.visible=true;crosshair.mouseX=mx;crosshair.mouseY=my;
-        const totalCandleW=chartCoords.cW+chartCoords.gap;
-        const candleIdx=clamp(Math.round((mx-plotL)/totalCandleW),0,data.length-1);
+        const totalCandleW=chartCoords.totalCandleW||(chartCoords.cW+chartCoords.gap);
+        const candleIdx=clamp(Math.round((mx-chartCoords.x(0))/totalCandleW),0,data.length-1);
         const candle=data[candleIdx];
         if(candle){
           const d=new Date(candle.t);
@@ -1528,30 +1531,27 @@ let priceCenter=0; // Center price for zoom
         dateEl.style.display="block";priceEl.style.display="block";
         dateEl.style.left=mx+"px";dateEl.style.bottom="0";
         priceEl.style.top=my+"px";priceEl.style.right="0";
-        if(!S.dragType)drawChart();
+        if(!S.dragType)requestDrawChart();
       } else {
         crosshair.visible=false;$("crossDate").style.display="none";$("crossPrice").style.display="none";
-        if(!S.dragType)drawChart();
+        if(!S.dragType)requestDrawChart();
       }
     }
     
     if(!S.dragType)return;
     
     if(S.dragType==="pan"){
-      // Pan - move view horizontally and vertically
+      // Pan sub-vela continuo (horizontal + vertical via vPanOffset, que drawChart respeta)
       const dx=e.clientX-S._dx;
-      const candleW=chartCoords.cW+chartCoords.gap;
-      S.panX=Math.max(0,S._dp-Math.round(dx/candleW));
-      // Vertical pan
+      const candleW=chartCoords.totalCandleW||((chartCoords.cW+chartCoords.gap)||8);
+      S.panX=Math.max(0,S._dp-dx/candleW);
       const dy=e.clientY-S._dy;
       const rect2=cw.getBoundingClientRect();
       const plotH=rect2.height-4;
       const priceRange=S._dhi-S._dlo;
       const pricePerPixel=priceRange/plotH;
-      chartPlot.lo=S._dlo-dy*pricePerPixel;
-      chartPlot.hi=S._dhi-dy*pricePerPixel;
-      chartPlot.rng=chartPlot.hi-chartPlot.lo;
-      drawChart();
+      vPanOffset=(S._dvPan||0)+dy*pricePerPixel;
+      requestDrawChart();
       return;
     }
     
@@ -1560,7 +1560,7 @@ let priceCenter=0; // Center price for zoom
       const dx=e.clientX-S._dx;
       const zoomFactor=1+dx*0.005;
       S.zoom=clamp(S._zoomStart*zoomFactor,0.2,50);
-      drawChart();
+      requestDrawChart();
       return;
     }
     
@@ -1568,7 +1568,7 @@ let priceCenter=0; // Center price for zoom
       // Zoom price axis - change scale
       const dy=e.clientY-S._dy;
       priceScale=clamp(S._priceScaleStart*(1+dy*0.005),0.1,10);
-      drawChart();
+      requestDrawChart();
       return;
     }
     
@@ -1578,8 +1578,8 @@ let priceCenter=0; // Center price for zoom
     const price=chartPlot.hi-(my-2)/chartPlot.h*chartPlot.rng;
     const trade=S.open[S.selectedTrade];
     if(!trade)return;
-    if(S.dragType==="sl"){trade.sl=price;trade.slPips=Math.abs(trade.entryPrice-price)/trade.pip;$("editSL").value=trade.slPips.toFixed(1);drawChart()}
-    if(S.dragType==="tp"){trade.tp=price;trade.tpPips=Math.abs(price-trade.entryPrice)/trade.pip;$("editTP").value=trade.tpPips.toFixed(1);drawChart()}
+    if(S.dragType==="sl"){trade.sl=price;trade.slPips=Math.abs(trade.entryPrice-price)/trade.pip;$("editSL").value=trade.slPips.toFixed(1);requestDrawChart()}
+    if(S.dragType==="tp"){trade.tp=price;trade.tpPips=Math.abs(trade.entryPrice-price)/trade.pip;$("editTP").value=trade.tpPips.toFixed(1);requestDrawChart()}
   });
   
   window.addEventListener("mouseup",()=>{
@@ -2164,27 +2164,38 @@ function checkTrades(c){
 function drawChart(){
   const wrap=$("chartWrap"),dpr=window.devicePixelRatio||1;
   const W=wrap.clientWidth,H=wrap.clientHeight;if(W<10||H<10)return;
-  const mc=$("mainCanvas");mc.width=W*dpr;mc.height=H*dpr;mc.style.width=W+"px";mc.style.height=H+"px";
+  const mc=$("mainCanvas"),bw=Math.max(1,Math.round(W*dpr)),bh=Math.max(1,Math.round(H*dpr));
+  if(mc.width!==bw)mc.width=bw;
+  if(mc.height!==bh)mc.height=bh;
+  if(mc.style.width!==W+"px")mc.style.width=W+"px";
+  if(mc.style.height!==H+"px")mc.style.height=H+"px";
   const ctx=mc.getContext("2d");ctx.setTransform(dpr,0,0,dpr,0,0);
   const xW=$("xAxisWrap").clientWidth,xH=30;
-  const xc=$("xAxisCanvas");xc.width=xW*dpr;xc.height=xH*dpr;xc.style.width=xW+"px";xc.style.height=xH+"px";
+  const xc=$("xAxisCanvas"),xw=Math.max(1,Math.round(xW*dpr)),xh=Math.max(1,Math.round(xH*dpr));
+  if(xc.width!==xw)xc.width=xw;
+  if(xc.height!==xh)xc.height=xh;
+  if(xc.style.width!==xW+"px")xc.style.width=xW+"px";
+  if(xc.style.height!==xH+"px")xc.style.height=xH+"px";
   const xctx=xc.getContext("2d");xctx.setTransform(dpr,0,0,dpr,0,0);
 
   const priceScaleW=68;
   const plotL=2,plotR=W-priceScaleW,plotH=H-4,plotW=plotR-plotL;
   const end=S.idx+1;
-  
+
   const baseCandleW=7;
   const cW=Math.max(1.5,Math.min(25,baseCandleW*S.zoom));
   const gap=Math.max(0.2,cW*0.22);
   const totalCandleW=cW+gap;
-  const maxVisible=Math.floor(plotW/totalCandleW);
-  const visCount=Math.max(3,Math.min(end,maxVisible));
-  
-  const maxPan=Math.max(0,end-visCount);
-  S.panX=clamp(S.panX,0,maxPan);
-  const start=Math.max(0,end-visCount-S.panX);
-  const data=S.candles.slice(start,end);if(data.length<1)return;
+  const maxVisible=plotW/totalCandleW;
+  const visF=Math.max(3,Math.min(end,maxVisible));
+
+  const maxPan=Math.max(0,end-visF);
+  S.panX=clamp(S.panX||0,0,maxPan);
+  const endF=end-S.panX;
+  const startF=endF-visF;
+  const start=Math.max(0,Math.floor(startF));
+  const data=S.candles.slice(start,Math.min(end,Math.max(start+1,Math.ceil(endF))));
+  if(data.length<1)return;
 
   // Calculate price range with extra space for SL/TP
   let lo=Infinity,hi=-Infinity;
@@ -2212,11 +2223,12 @@ function drawChart(){
   
   const rng=hi-lo;
 
-  const x=i=>plotL+i*totalCandleW+cW/2;
+  const x=i=>plotL+(start+i-startF)*totalCandleW+cW/2;
+  const xg=gi=>plotL+(gi-startF)*totalCandleW+cW/2;
   const y=v=>2+plotH-((v-lo)/rng)*plotH;
-  
+
   chartPlot={lo,hi,rng,h:plotH};
-  chartCoords={x,y,cW,gap,plotL,plotR,plotH,data,start};
+  chartCoords={x,xg,y,cW,gap,totalCandleW,plotL,plotR,plotH,data,start,startF,endF};
 
   // Background
   ctx.fillStyle=candleColors.bg;ctx.fillRect(0,0,W,H);
@@ -2239,21 +2251,9 @@ function drawChart(){
 
   // Trade markers + SL/TP lines
   S.open.forEach((t,i)=>{
-    // Show pending orders even if entry is not in visible range
-    if(t.status!=="PENDING"&&(t.entryIdx<start||t.entryIdx>=end))return;
-    
-    // Para PENDING, calcular posición basada en el rango visible
-    let rel;
-    if(t.status==="PENDING"){
-      // Encontrar posición relativa basada en el precio de entrada
-      const entryY=y(t.entryPrice);
-      // Usar la posición actual del cursor o la mitad del gráfico
-      rel=Math.max(0,Math.min(data.length-1,Math.floor((data.length)/2)));
-    }else{
-      rel=t.entryIdx-start;
-    }
-    
-    const xx=x(rel);
+    // Pending orders: ancladas a la barra actual (borde derecho), nunca al centro falso
+    if(t.status!=="PENDING"&&(t.entryIdx<startF-2||t.entryIdx>endF+2))return;
+    const xx=t.status==="PENDING"?x(data.length-1):xg(t.entryIdx);
     const isSelected=S.selectedTrade===i;
     const lastPrice=data[data.length-1]?.c||t.entryPrice;
     const isProfit=t.type==="LONG"?lastPrice>t.entryPrice:lastPrice<t.entryPrice;
@@ -2352,7 +2352,12 @@ function drawChart(){
   }
 }
 
-function render(){drawChart();updateUI();renderTrades();renderMetrics();drawEquity()}
+let _chartRaf=null;
+function requestDrawChart(){
+  if(_chartRaf)return;
+  _chartRaf=requestAnimationFrame(()=>{_chartRaf=null;if(S.loaded)drawChart()});
+}
+function render(){if(_chartRaf){cancelAnimationFrame(_chartRaf);_chartRaf=null}drawChart();updateUI();renderTrades();renderMetrics();drawEquity()}
 function updateUI(){$("openCnt").textContent=S.open.length;$("closedCnt").textContent=S.closed.length;$("cIdx").textContent=S.idx;$("cTotal").textContent=S.candles.length;$("progFill").style.width=(S.candles.length>1?(S.idx/(S.candles.length-1))*100:0)+"%";const c=S.candles[S.idx];if(c)$("cDate").textContent=fmtT(c.t);if($("mCAP")){$("mCAP").textContent="$"+S.balance.toLocaleString("en-US",{minimumFractionDigits:0,maximumFractionDigits:0});$("mCAP").style.color=S.balance>=S.initial?"var(--bull)":"var(--bear)"}if($("bbBalance")){$("bbBalance").textContent="$"+S.balance.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});$("bbBalance").style.color=S.balance>=S.initial?"var(--bull)":"var(--bear)"}}
 function renderTrades(){
   const l=$("tradesList"),tr=S.tab==="open"?S.open:S.closed;

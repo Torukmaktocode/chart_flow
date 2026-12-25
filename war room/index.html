@@ -698,8 +698,12 @@ function fmtP(sym,p){
   if(p>1000) return p.toLocaleString('en',{maximumFractionDigits:0});
   return '$'+p.toFixed(2);
 }
+function setHtmlIfChanged(id, html){
+  const el = document.getElementById(id);
+  if(el && el.dataset.lastHtml !== html){ el.innerHTML = html; el.dataset.lastHtml = html; }
+}
 function renderMkt(){
-  document.getElementById('mktP').innerHTML=MKT_ORDER.map(sym=>{
+  const html = MKT_ORDER.map(sym=>{
     const d=mktData[sym]; if(!d) return '';
     const pct=(d.changePct||0), dir=pct>=0?'up':'dn';
     return `<div class="mr">
@@ -708,6 +712,7 @@ function renderMkt(){
       <span class="mc ${dir}">${pct>=0?'+':''}${pct.toFixed(2)}%</span>
     </div>`;
   }).filter(Boolean).join('');
+  setHtmlIfChanged('mktP', html);
   document.getElementById('mktTit').textContent=t('mktTit');
 }
 function renderTicker(){
@@ -718,7 +723,8 @@ function renderTicker(){
     const pct=((d.changePct||0)>=0?'+':'')+(d.changePct||0).toFixed(2)+'%';
     return `<div class="tk"><span class="tks">${sym}</span><span class="${dir}">${fmtP(sym,d.price)}</span><span class="${dir}" style="font-size:9px">${pct}</span></div>`;
   }).filter(Boolean);
-  document.getElementById('tkRow').innerHTML=parts.length?parts.join(''):`<span style="font-size:10px;color:var(--tx4)">${lang==='es'?'Iniciando servidor...':'Starting server...'}</span>`;
+  const html = parts.length ? parts.join('') : `<span style="font-size:10px;color:var(--tx4)">${lang==='es'?'Iniciando servidor...':'Starting server...'}</span>`;
+  setHtmlIfChanged('tkRow', html);
 }
 
 // ── CALENDAR ──────────────────────────────────────────────

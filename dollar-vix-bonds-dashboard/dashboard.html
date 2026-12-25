@@ -214,13 +214,19 @@ function view(key){
 function clamp(v,lo,hi){ return Math.max(lo,Math.min(hi,v)); }
 function fitCanvas(canvas, width, height){
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.round(width * dpr));
-  canvas.height = Math.max(1, Math.round(height * dpr));
-  canvas.style.width = width + "px";
-  canvas.style.height = height + "px";
+  const bw = Math.max(1, Math.round(width * dpr)), bh = Math.max(1, Math.round(height * dpr));
+  if(canvas.width !== bw) canvas.width = bw;
+  if(canvas.height !== bh) canvas.height = bh;
+  if(canvas.style.width !== width + "px") canvas.style.width = width + "px";
+  if(canvas.style.height !== height + "px") canvas.style.height = height + "px";
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return ctx;
+}
+const _drawRaf = {};
+function scheduleRedrawKey(key){
+  if(_drawRaf[key]) return;
+  _drawRaf[key] = requestAnimationFrame(() => { delete _drawRaf[key]; redrawKey(key); });
 }
 function fmt(v, inst){ return Number(v).toLocaleString("en-US",{minimumFractionDigits:inst.decimals,maximumFractionDigits:inst.decimals}) + inst.suffix; }
 function fmtTime(ms){ return new Date(ms).toLocaleTimeString("en-US",{timeZone:"America/New_York",hour:"2-digit",minute:"2-digit",hour12:false}); }
@@ -372,7 +378,7 @@ function buildPanel(inst){
       const panDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       v.xOffset = (v.xOffset || 0) + panDelta / 42;
       clampOffset(v, totalBars);
-      redrawKey(inst.key);
+      scheduleRedrawKey(inst.key);
       return;
     }
 
@@ -407,7 +413,7 @@ function buildPanel(inst){
     const barsPerPx = visibleCount / drag.width;
     v.xOffset = drag.offset + (e.clientX - drag.x) * barsPerPx;
     clampOffset(v, drag.total);
-    redrawKey(inst.key);
+    scheduleRedrawKey(inst.key);
   });
 
   window.addEventListener("mouseup", () => { dragState[inst.key] = null; });

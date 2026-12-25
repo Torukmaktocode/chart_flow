@@ -411,13 +411,19 @@ function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
 function fitCanvas(canvas, width, height) {
   var dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, Math.round(width * dpr));
-  canvas.height = Math.max(1, Math.round(height * dpr));
-  canvas.style.width = width + 'px';
-  canvas.style.height = height + 'px';
+  var bw = Math.max(1, Math.round(width * dpr)), bh = Math.max(1, Math.round(height * dpr));
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+  if (canvas.style.width !== width + 'px') canvas.style.width = width + 'px';
+  if (canvas.style.height !== height + 'px') canvas.style.height = height + 'px';
   var ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return ctx;
+}
+var _drawRaf = {};
+function scheduleRedrawSymbol(sym) {
+  if (_drawRaf[sym]) return;
+  _drawRaf[sym] = requestAnimationFrame(function(){ delete _drawRaf[sym]; redrawSymbol(sym); });
 }
 
 function drawSmoothPriceLine(ctx, points) {
@@ -520,7 +526,7 @@ function wirePanelInteractions(s, panel) {
       view.xOffset = (view.xOffset || 0) + panDelta / 42;
       view.yZoom = 1; view.targetYZoom = 1;
       clampOffset(view, totalBars);
-      redrawSymbol(s.sym);
+      scheduleRedrawSymbol(s.sym);
       return;
     }
     var factor = Math.exp((-e.deltaY / 2400));
@@ -555,7 +561,7 @@ function wirePanelInteractions(s, panel) {
     view.xOffset = drag.offset + (e.clientX - drag.x) * barsPerPx;
     view.yZoom = 1; view.targetYZoom = 1;
     clampOffset(view, drag.total);
-    redrawSymbol(s.sym);
+    scheduleRedrawSymbol(s.sym);
   });
 
   window.addEventListener('mouseup', function() { DRAG_STATE[s.sym] = null; });
